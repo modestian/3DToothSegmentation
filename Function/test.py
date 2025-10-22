@@ -129,16 +129,20 @@ def check_dependencies():
 # 添加使用trimesh预处理模型文件的函数
 def preprocess_model_file(input_file, output_dir):
     """
-    使用trimesh库处理模型文件，确保返回的是OBJ格式
-    如果输入已经是OBJ文件，直接返回
-    否则，将文件转换为OBJ格式并返回保存的文件路径
+    使用trimesh库处理模型文件，确保返回的是OBJ格式并保存到output_dir
+    无论输入是否已经是OBJ文件，都会复制到output_dir目录
+    返回保存的文件路径和是否为转换/复制文件的标志
     """
     import trimesh
+    import shutil
     
     # 获取文件扩展名（小写）
     file_ext = os.path.splitext(input_file)[1].lower()
     file_name = os.path.basename(input_file)
     base_name = os.path.splitext(file_name)[0]
+    
+    # 创建保存文件的路径
+    output_file_path = os.path.join(output_dir, f"{base_name}.obj")
     
     # 尝试从文件名中提取jaw信息（upper或lower）
     jaw_info = None
@@ -148,9 +152,9 @@ def preprocess_model_file(input_file, output_dir):
     elif 'lower' in file_lower:
         jaw_info = 'lower'
     
-    # 如果已经是.obj文件，需要检查是否包含jaw信息
+    # 如果已经是.obj文件
     if file_ext == '.obj':
-        print(f"文件 {file_name} 已是OBJ格式，检查是否包含jaw信息...")
+        print(f"文件 {file_name} 已是OBJ格式，检查是否包含jaw信息并复制到转换目录...")
         
         # 读取文件的第一行，检查是否有jaw注释
         has_jaw_comment = False
@@ -168,16 +172,13 @@ def preprocess_model_file(input_file, output_dir):
         except Exception as e:
             print(f"  读取文件时出错: {e}")
         
-        # 如果文件没有jaw信息，但我们从文件名中提取到了，需要修改文件
+        # 检查是否需要修改文件（添加jaw信息）或直接复制
         if not has_jaw_comment and jaw_info:
             print(f"  需要添加jaw注释到OBJ文件中...")
             try:
                 # 读取原始内容
                 with open(input_file, 'r') as f:
                     lines = f.readlines()
-                
-                # 创建新文件路径（保存到转换目录）
-                obj_file_path = os.path.join(output_dir, f"{base_name}.obj")
                 
                 # 检查第一行是否已经是注释行
                 if lines and lines[0].strip().startswith('#'):
@@ -188,14 +189,24 @@ def preprocess_model_file(input_file, output_dir):
                     lines.insert(0, f"# {jaw_info}\n")
                 
                 # 写入新文件
-                with open(obj_file_path, 'w') as f:
+                with open(output_file_path, 'w') as f:
                     f.writelines(lines)
                 
-                print(f"  已将文件复制并添加jaw信息到: {obj_file_path}")
-                return obj_file_path, True
+                print(f"  已将文件复制并添加jaw信息到: {output_file_path}")
+                return output_file_path, True
             except Exception as e:
                 print(f"  修改文件时出错: {e}")
-                print("  继续使用原始文件")
+                # 如果修改失败，尝试直接复制
+                print("  尝试直接复制文件到转换目录...")
+        
+        # 如果不需要修改或修改失败，直接复制文件到输出目录
+        try:
+            shutil.copy2(input_file, output_file_path)
+            print(f"  已将文件复制到转换目录: {output_file_path}")
+            return output_file_path, True
+        except Exception as e:
+            print(f"  复制文件时出错: {e}")
+            print("  继续使用原始文件")
         
         # 如果没有jaw信息且无法从文件名中提取，添加警告
         if not jaw_info:
@@ -215,9 +226,6 @@ def preprocess_model_file(input_file, output_dir):
         # 加载模型文件
         mesh = trimesh.load(input_file)
         
-        # 创建保存转换后OBJ文件的路径
-        obj_file_path = os.path.join(output_dir, f"{base_name}.obj")
-        
         # 为网格顶点添加颜色属性 - 添加默认灰度颜色值 (0.50196078, 0.50196078, 0.50196078)
         # 这样生成的OBJ文件会包含顶点颜色信息，与ORDHT9TX_lower.obj格式一致
         if hasattr(mesh, 'vertices'):
@@ -227,14 +235,14 @@ def preprocess_model_file(input_file, output_dir):
             print(f"  成功为模型添加灰度颜色信息")
         
         # 导出为OBJ格式
-        mesh.export(obj_file_path)
+        mesh.export(output_file_path)
         
         # 如果从文件名中提取到了jaw信息，需要修改OBJ文件添加注释
         if jaw_info:
             print(f"  添加jaw信息到转换后的OBJ文件: {jaw_info}")
             try:
                 # 读取导出的内容
-                with open(obj_file_path, 'r') as f:
+                with open(output_file_path, 'r') as f:
                     lines = f.readlines()
                 
                 # 检查第一行是否已经是注释行
@@ -246,7 +254,7 @@ def preprocess_model_file(input_file, output_dir):
                     lines.insert(0, f"# {jaw_info}\n")
                 
                 # 写回文件
-                with open(obj_file_path, 'w') as f:
+                with open(output_file_path, 'w') as f:
                     f.writelines(lines)
             except Exception as e:
                 print(f"  添加jaw注释时出错: {e}")
@@ -254,8 +262,8 @@ def preprocess_model_file(input_file, output_dir):
             print(f"  警告: 无法从文件名中确定jaw信息(upper/lower)")
             print(f"  这可能导致推理失败，请考虑重命名文件以包含'upper'或'lower'关键字")
         
-        print(f"成功转换为OBJ格式，保存路径: {obj_file_path}")
-        return obj_file_path, True  # 返回保存的文件路径和是否为转换文件的标志
+        print(f"成功转换为OBJ格式，保存路径: {output_file_path}")
+        return output_file_path, True  # 返回保存的文件路径和是否为转换文件的标志
         
     except Exception as e:
         print(f"转换文件时出错: {e}")
@@ -274,6 +282,9 @@ def main():
     if not project_root:
         print("无法设置正确的路径，请检查项目结构。")
         return
+    
+    # 导入必要的库用于调用外部脚本
+    import subprocess
     
     try:
         # 尝试导入模块
@@ -312,6 +323,15 @@ def main():
     converted_obj_dir = os.path.join(project_root, 'ConvertedOBJ')
     os.makedirs(converted_obj_dir, exist_ok=True)
     print(f"转换后的OBJ文件将保存在: {converted_obj_dir}")
+    
+    # 添加对齐后的OBJ文件保存目录
+    aligned_meshes_dir = os.path.join(project_root, 'AlignedMeshes')
+    os.makedirs(aligned_meshes_dir, exist_ok=True)
+    print(f"对齐后的OBJ文件将保存在: {aligned_meshes_dir}")
+    
+    # 对齐脚本路径
+    align_script_path = os.path.join(project_root, 'Function', 'align_file_direction.py')
+    print(f"对齐脚本路径: {align_script_path}")
     
     # 检查数据目录
     if not os.path.exists(data_dir):
@@ -389,30 +409,68 @@ def main():
             print("3. 或者尝试使用其他不需要CUDA扩展的模型，如pointnet或dgcnn")
         return
     
-    # 处理每个模型文件
+    # 预处理所有文件
+    converted_files = []
     for i, model_file in enumerate(model_files):
-        print(f"处理文件 {i+1}/{len(model_files)}: {model_file}")
+        print(f"预处理文件 {i+1}/{len(model_files)}: {model_file}")
         
         # 预处理文件，确保是OBJ格式，并保存到指定目录
         obj_file, is_converted = preprocess_model_file(model_file, converted_obj_dir)
+        converted_files.append((obj_file, model_file))
         
-        # 生成输出文件名
-        base_name = os.path.basename(model_file).split('.')[0]
+    # 预处理完成后，调用方向对齐脚本
+    print("\n预处理完成，开始调用方向对齐脚本...")
+    try:
+        # 使用subprocess调用align_file_direction.py
+        # 由于align_file_direction.py已经配置了云服务器路径，我们只需要执行它
+        result = subprocess.run(
+            [sys.executable, align_script_path],
+            check=True,
+            capture_output=True,
+            text=True
+        )
+        print("方向对齐脚本执行结果:")
+        print(result.stdout)
+        if result.stderr:
+            print("警告:", result.stderr)
+    except subprocess.CalledProcessError as e:
+        print(f"方向对齐脚本执行失败: {e}")
+        print(f"错误输出: {e.stderr}")
+        print("将尝试继续使用原始转换后的文件进行分割...")
+    
+    # 从对齐后的目录中处理文件
+    for i, (converted_file, original_file) in enumerate(converted_files):
+        # 获取原始文件名（不包含路径和扩展名）
+        base_name = os.path.basename(original_file).split('.')[0]
         output_file = os.path.join(save_dir, f"{base_name}_results.json")
+        
+        # 尝试从对齐后的目录中获取文件
+        aligned_file_name = os.path.basename(converted_file)
+        aligned_file = os.path.join(aligned_meshes_dir, aligned_file_name)
+        
+        # 如果对齐后的文件存在，使用它；否则使用原始转换文件
+        if os.path.exists(aligned_file):
+            segmentation_file = aligned_file
+            print(f"处理文件 {i+1}/{len(converted_files)}: 使用对齐后的文件 {aligned_file_name}")
+        else:
+            segmentation_file = converted_file
+            print(f"警告: 对齐后的文件不存在 {aligned_file}, 将使用原始转换文件 {aligned_file_name}")
         
         try:
             # 执行分割
-            print(f"正在对预处理后的OBJ文件进行分割: {os.path.basename(obj_file)}")
-            pred_obj.process(obj_file, output_file)
+            print(f"正在对文件进行分割: {os.path.basename(segmentation_file)}")
+            pred_obj.process(segmentation_file, output_file)
             print(f"成功保存结果到: {output_file}")
         except Exception as e:
-            print(f"处理文件时出错: {model_file}")
+            print(f"处理文件时出错: {original_file}")
             print(f"错误信息: {str(e)}")
             import traceback
             traceback.print_exc()
     
     print("所有文件处理完成！")
     print(f"转换后的OBJ文件保存在: {converted_obj_dir}")
+    print(f"对齐后的OBJ文件保存在: {aligned_meshes_dir}")
+    print(f"分割结果保存在: {save_dir}")
 
 if __name__ == "__main__":
     main()
