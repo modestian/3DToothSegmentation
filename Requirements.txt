@@ -1,0 +1,10 @@
+torch == 1.7.1
+wandb
+PyYAML
+open3d
+multimethod
+termcolor
+trimesh
+easydict
+numpy
+scikit-learn
