@@ -63,21 +63,43 @@ class ScanSegmentation():  # SegmentationAlgorithm is not inherited in this clas
     @staticmethod
     def get_jaw(scan_path):
         try:
-            # read jaw from filename
-            _, jaw = os.path.basename(scan_path).split('.')[0].split('_')
-        except:
-            # read from first line in obj file
+            # 从文件名中直接搜索关键字（更可靠的方法）
+            filename = os.path.basename(scan_path).lower()
+            if "upper" in filename:
+                return "upper"
+            elif "lower" in filename:
+                return "lower"
+            
+            # 如果文件名中没有明确的关键字，尝试从文件名结构中提取
+            try:
+                # 尝试下划线分割（原始方法）
+                _, jaw_part = os.path.basename(scan_path).split('.')[0].split('_', 1)
+                if "upper" in jaw_part.lower():
+                    return "upper"
+                elif "lower" in jaw_part.lower():
+                    return "lower"
+            except:
+                pass
+                
+            # 尝试从文件的第一行读取jaw信息（注释行）
             try:
                 with open(scan_path, 'r') as f:
-                    jaw = f.readline()[2:-1]
-                if jaw not in ["upper", "lower"]:
-                    return None
+                    first_line = f.readline().strip()
+                    if first_line.startswith('#'):
+                        jaw_part = first_line[1:].strip().lower()
+                        if "upper" in jaw_part:
+                            return "upper"
+                        elif "lower" in jaw_part:
+                            return "lower"
             except Exception as e:
-                print(str(e))
-                print(traceback.format_exc())
-                return None
-
-        return jaw
+                print(f"从文件注释中读取jaw信息时出错: {e}")
+                
+        except Exception as e:
+            print(f"获取jaw信息时出错: {e}")
+            print(traceback.format_exc())
+        
+        # 如果所有方法都失败，返回None
+        return None
 
     def predict(self, inputs):
         """
@@ -101,7 +123,7 @@ class ScanSegmentation():  # SegmentationAlgorithm is not inherited in this clas
             elif jaw=="upper":
                 pass
             else:
-                raise "jaw name error"
+                raise Exception("jaw name error")
             print("jaw processed is:", jaw)
         except Exception as e:
             print(str(e))

@@ -58,7 +58,16 @@ def get_principal_axes(mesh):
     sorted_indices = np.argsort(eigenvalues)[::-1]
     return eigenvectors[:, sorted_indices]
 
-def align_mesh_to_reference(target_mesh, reference_mesh):
+def get_jaw_type(filename):
+    """从文件名中识别上下颌类型"""
+    filename_lower = filename.lower()
+    if "upper" in filename_lower:
+        return "upper"
+    elif "lower" in filename_lower:
+        return "lower"
+    return None
+
+def align_mesh_to_reference(target_mesh, reference_mesh, filename):
     """将目标网格与参考网格的坐标轴对齐"""
     # 获取两个网格的主轴
     target_axes = get_principal_axes(target_mesh)
@@ -78,6 +87,12 @@ def align_mesh_to_reference(target_mesh, reference_mesh):
     aligned_mesh = target_mesh.copy()
     aligned_mesh.vertices = (aligned_mesh.vertices - aligned_mesh.centroid) @ rotation_matrix.T
     aligned_mesh.vertices += reference_mesh.centroid
+    
+    # 检查是否为upper jaw，如果是则进行z轴对称处理
+    jaw_type = get_jaw_type(filename)
+    if jaw_type == "upper":
+        print(f"对{filename}进行z轴对称处理")
+        aligned_mesh.vertices[:, 2] = -aligned_mesh.vertices[:, 2]
 
     return aligned_mesh
 
@@ -101,7 +116,7 @@ def process_all_files():
                 continue
 
             # 对齐网格
-            aligned_mesh = align_mesh_to_reference(target_mesh, reference_mesh)
+            aligned_mesh = align_mesh_to_reference(target_mesh, reference_mesh, filename)
             if not aligned_mesh:
                 print(f"无法对齐文件: {filename}")
                 continue
