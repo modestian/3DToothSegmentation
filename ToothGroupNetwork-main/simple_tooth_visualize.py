@@ -63,21 +63,10 @@ colors = np.zeros((len(mesh.vertices), 3))
 for i in range(len(mesh.vertices)):
     colors[i] = label_to_color(labels[i])
 
-# 检查是否为upper jaw，如果是则对顶点颜色应用z轴反方向处理
-filename = os.path.basename(args.mesh_path)
-jaw_type = get_jaw_type(filename)
-if jaw_type == "upper":
-    print(f"对{filename}进行z轴反方向染色处理")
-    # 创建临时网格副本用于保存
-    output_mesh = mesh.copy()
-    # 对顶点进行z轴反方向处理
-    output_mesh.vertices[:, 2] = -output_mesh.vertices[:, 2]
-    # 设置顶点颜色
-    output_mesh.visual.vertex_colors = colors
-else:
-    # 直接设置顶点颜色
-    mesh.visual.vertex_colors = colors
-    output_mesh = mesh
+# 取消对upper jaw的特殊处理，所有模型使用相同的染色逻辑
+output_mesh = mesh.copy()
+# 直接设置顶点颜色
+output_mesh.visual.vertex_colors = colors
 
 # 保存为带颜色的PLY文件
 output_path = args.output_file
@@ -89,10 +78,7 @@ print("2. 使用MeshLab、CloudCompare、Blender或其他3D查看器打开")
 print("3. 在查看器中可以旋转、缩放模型查看不同角度")
 print("4. 不同的牙齿会显示为不同的颜色")
 
-# 可选：导出为ASCII STL格式（如果需要）
-stl_output = os.path.splitext(output_path)[0] + '.stl'
-output_mesh.export(stl_output, file_type='stl_ascii')
-print(f"\n也已保存为STL格式: {stl_output}")
+# 仅导出PLY格式文件
 
 # 统计信息
 unique_labels = np.unique(labels)

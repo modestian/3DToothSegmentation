@@ -69,8 +69,34 @@ def get_jaw_type(filename):
 
 def align_mesh_to_reference(target_mesh, reference_mesh, filename):
     """将目标网格与参考网格的坐标轴对齐"""
+    # 检查是否为upper jaw
+    jaw_type = get_jaw_type(filename)
+    
+    # 先创建网格副本
+    aligned_mesh = target_mesh.copy()
+    
+    # 如果是上颚，先进行z轴反转
+    if jaw_type == "upper":
+        print(f"对{filename}先进行z轴对称处理")
+        aligned_mesh.vertices[:, 2] = -aligned_mesh.vertices[:, 2]
+        
+        # 反转所有面的方向，这会改变法线方向
+        if hasattr(aligned_mesh, 'faces') and aligned_mesh.faces is not None:
+            # 反转每个面的顶点顺序
+            aligned_mesh.faces = np.flip(aligned_mesh.faces, axis=1)
+        
+        # 强制重新计算法线以确保一致性 - 使用trimesh正确的方法
+        if hasattr(aligned_mesh, 'update_normals'):
+            aligned_mesh.update_normals()
+        else:
+            # 如果没有update_normals方法，尝试删除现有的法线缓存，让trimesh在需要时重新计算
+            if hasattr(aligned_mesh, '_face_normals'):
+                delattr(aligned_mesh, '_face_normals')
+            if hasattr(aligned_mesh, '_vertex_normals'):
+                delattr(aligned_mesh, '_vertex_normals')
+    
     # 获取两个网格的主轴
-    target_axes = get_principal_axes(target_mesh)
+    target_axes = get_principal_axes(aligned_mesh)  # 使用可能已经反转过的网格
     reference_axes = get_principal_axes(reference_mesh)
 
     if target_axes is None or reference_axes is None:
@@ -84,15 +110,8 @@ def align_mesh_to_reference(target_mesh, reference_mesh, filename):
         rotation_matrix[:, -1] *= -1
 
     # 应用旋转
-    aligned_mesh = target_mesh.copy()
     aligned_mesh.vertices = (aligned_mesh.vertices - aligned_mesh.centroid) @ rotation_matrix.T
     aligned_mesh.vertices += reference_mesh.centroid
-    
-    # 检查是否为upper jaw，如果是则进行z轴对称处理
-    jaw_type = get_jaw_type(filename)
-    if jaw_type == "upper":
-        print(f"对{filename}进行z轴对称处理")
-        aligned_mesh.vertices[:, 2] = -aligned_mesh.vertices[:, 2]
 
     return aligned_mesh
 
