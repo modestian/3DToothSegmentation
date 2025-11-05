@@ -206,6 +206,18 @@ def project_points_to_plane(points, a, b, c, d, normal):
     print(f"成功将 {len(points)} 个点投影到平面上")
     return projected_points
 
+def filter_tooth_vertices(vertices, labels):
+    """
+    筛选出牙列的顶点（非零标签的顶点）
+    :param vertices: 所有顶点
+    :param labels: 顶点标签
+    :return: 牙列顶点
+    """
+    # 筛选非零标签的顶点（通常零表示非牙齿组织）
+    tooth_vertices = vertices[labels != 0]
+    print(f"筛选出牙列顶点，共 {len(tooth_vertices)} 个")
+    return tooth_vertices
+
 def project_to_2d(projected_points, normal):
     """
     将平面上的点转换为2D坐标
@@ -239,13 +251,34 @@ def generate_projection_image(points_2d, output_path, dpi=300):
     :param output_path: 输出文件路径
     :param dpi: 图像分辨率
     """
-    plt.figure(figsize=(10, 10), dpi=dpi)
+    plt.figure(figsize=(10, 10), dpi=dpi, facecolor='white')
     
-    # 绘制点云
-    plt.scatter(points_2d[:, 0], points_2d[:, 1], s=1, alpha=0.8, c='black')
+    # 使用2D直方图进行密度渲染，呈现灰色效果
+    # 首先计算合适的bins数量
+    range_x = np.max(points_2d[:, 0]) - np.min(points_2d[:, 0])
+    range_y = np.max(points_2d[:, 1]) - np.min(points_2d[:, 1])
+    
+    # 根据点云密度动态调整bins数量
+    bin_count = int(np.sqrt(len(points_2d)) * 0.5)
+    bin_count = max(50, min(bin_count, 500))  # 设置合理范围
+    
+    # 创建2D直方图
+    H, xedges, yedges = np.histogram2d(
+        points_2d[:, 0], 
+        points_2d[:, 1], 
+        bins=bin_count,
+        density=True
+    )
+    
+    # 使用灰度颜色映射，反向显示（高密度区域更亮）
+    plt.imshow(H.T, 
+              origin='lower', 
+              cmap='gray_r',  # 反向灰度图
+              interpolation='bilinear',
+              extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
     
     # 设置坐标轴范围，使图像居中
-    margin = (np.max(points_2d) - np.min(points_2d)) * 0.1
+    margin = max(range_x, range_y) * 0.1
     x_min, x_max = np.min(points_2d[:, 0]) - margin, np.max(points_2d[:, 0]) + margin
     y_min, y_max = np.min(points_2d[:, 1]) - margin, np.max(points_2d[:, 1]) + margin
     
@@ -260,7 +293,7 @@ def generate_projection_image(points_2d, output_path, dpi=300):
     
     # 保存图像，去除周围空白
     plt.tight_layout(pad=0)
-    plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=dpi)
+    plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=dpi, facecolor='white')
     plt.close()
     
     print(f"成功生成二维投影图像并保存到: {output_path}")
@@ -302,8 +335,11 @@ def main():
         # 生成平面
         a, b, c, d, normal = calculate_plane_equation(p1, p2, p3)
         
-        # 投影所有顶点到平面
-        projected_points = project_points_to_plane(mesh.vertices, a, b, c, d, normal)
+        # 筛选出牙列顶点
+        tooth_vertices = filter_tooth_vertices(mesh.vertices, labels)
+        
+        # 投影牙列顶点到平面
+        projected_points = project_points_to_plane(tooth_vertices, a, b, c, d, normal)
         
         # 转换为2D坐标
         points_2d = project_to_2d(projected_points, normal)

@@ -471,6 +471,39 @@ def main():
     print(f"转换后的OBJ文件保存在: {converted_obj_dir}")
     print(f"对齐后的OBJ文件保存在: {aligned_meshes_dir}")
     print(f"分割结果保存在: {save_dir}")
+    
+    # 直接在命令行界面输出Linux指令
+    print("\n===== Linux运行指令 =====")
+    
+    # 为每个处理过的文件生成命令
+    for converted_file, original_file in converted_files:
+        base_name = os.path.basename(original_file).split('.')[0]
+        json_output = os.path.join(save_dir, f"{base_name}_results.json")
+        
+        # 尝试从对齐后的目录中获取文件
+        aligned_file_name = os.path.basename(converted_file)
+        aligned_file = os.path.join(aligned_meshes_dir, aligned_file_name)
+        
+        # 构建云服务器上的路径
+        cloud_aligned_mesh = f"/root/autodl-tmp/zac/ToothSeg/AlignedMeshes/{aligned_file_name}"
+        cloud_json_path = f"/root/autodl-tmp/zac/ToothSeg/ResultJson/{base_name}_results.json"
+        cloud_input_file = f"/root/autodl-tmp/zac/ToothSeg/Input/{os.path.basename(original_file)}"
+        cloud_output_ply = f"/root/autodl-tmp/zac/ToothSeg/{base_name}_colored_model.ply"
+        
+        # 生成可视化命令
+        visualize_cmd = f"python /root/autodl-tmp/zac/ToothSeg/ToothGroupNetwork-main/simple_tooth_visualize.py \\\n  --mesh_path \"{cloud_aligned_mesh}\" \\\n  --pred_json_path \"{cloud_json_path}\" \\\n  --output_file \"{cloud_output_ply}\""
+        
+        # 生成投影命令
+        projection_cmd = f"python /root/autodl-tmp/zac/ToothSeg/Function/generate_surface.py --mesh_path {cloud_input_file} --json_path {cloud_json_path}"
+        
+        # 如果JSON结果文件存在，显示命令
+        if os.path.exists(json_output):
+            print(f"\n为文件 {base_name} 生成的命令:")
+            print(f"可视化命令:")
+            print(visualize_cmd)
+            print(f"\n投影命令:")
+            print(projection_cmd)
+            print("=" * 50)
 
 if __name__ == "__main__":
     main()
