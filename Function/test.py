@@ -493,8 +493,8 @@ def main():
         # 生成可视化命令
         visualize_cmd = f"python /root/autodl-tmp/zac/ToothSeg/ToothGroupNetwork-main/simple_tooth_visualize.py \\\n  --mesh_path \"{cloud_aligned_mesh}\" \\\n  --pred_json_path \"{cloud_json_path}\" \\\n  --output_file \"{cloud_output_ply}\""
         
-        # 生成投影命令
-        projection_cmd = f"python /root/autodl-tmp/zac/ToothSeg/Function/generate_surface.py --mesh_path {cloud_input_file} --json_path {cloud_json_path}"
+        # 生成投影命令 (设置更高的分辨率)
+        projection_cmd = f"python /root/autodl-tmp/zac/ToothSeg/Function/generate_surface.py --mesh_path \"{cloud_aligned_mesh}\" --json_path \"{cloud_json_path}\" --dpi 600"
         
         # 如果JSON结果文件存在，显示命令
         if os.path.exists(json_output):

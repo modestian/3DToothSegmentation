@@ -2,7 +2,6 @@ import numpy as np
 import trimesh
 import os
 import json
-import argparse
 from scipy.spatial import distance
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
@@ -10,7 +9,7 @@ from sklearn.decomposition import PCA
 
 # 设置路径（云服务器路径）
 BASE_DIR = '/root/autodl-tmp/zac/ToothSeg'
-INPUT_DIR = os.path.join(BASE_DIR, 'Input')
+ALIGNED_MESHES_DIR = os.path.join(BASE_DIR, 'AlignedMeshes')  # 修改为AlignedMeshes目录
 RESULT_DIR = os.path.join(BASE_DIR, 'ResultJson')
 JAWPLANE_DIR = os.path.join(BASE_DIR, 'JawPlaneOutput')
 
@@ -218,66 +217,144 @@ def filter_tooth_vertices(vertices, labels):
     print(f"筛选出牙列顶点，共 {len(tooth_vertices)} 个")
     return tooth_vertices
 
-def project_to_2d(projected_points, normal):
+def project_to_2d(projected_points, normal, projection_type='pca'):
     """
     将平面上的点转换为2D坐标
     :param projected_points: 投影到平面上的3D点
     :param normal: 平面法向量
+    :param projection_type: 投影类型：'pca'（主成分分析）或'normal'（法线方向投影）
     :return: 2D坐标点
     """
-    # 确定两个正交于法向量的基向量
-    # 使用PCA方法找到主成分作为坐标轴
     centered_points = projected_points - np.mean(projected_points, axis=0)
-    pca = PCA(n_components=2)
-    pca.fit(centered_points)
     
-    # 获取前两个主成分作为2D坐标系的基
-    basis1 = pca.components_[0]
-    basis2 = pca.components_[1]
-    
-    # 投影到这两个基向量上得到2D坐标
-    points_2d = np.column_stack([
-        np.dot(centered_points, basis1),
-        np.dot(centered_points, basis2)
-    ])
+    if projection_type.lower() == 'normal':
+        # 法线方向投影：沿着平面法线方向进行投影
+        # 生成两个正交于法向量的基向量
+        # 选择第一个基向量（与法线正交的任意向量）
+        if np.abs(normal[0]) < np.abs(normal[1]):
+            # 如果Y或Z分量较大，选择X方向作为参考
+            basis1 = np.array([1, 0, 0])
+        else:
+            # 否则选择Y方向作为参考
+            basis1 = np.array([0, 1, 0])
+        
+        # 确保basis1与法线正交（通过叉乘）
+        basis1 = np.cross(normal, basis1)
+        basis1 = basis1 / np.linalg.norm(basis1)  # 归一化
+        
+        # 第二个基向量通过法线和第一个基向量的叉乘获得
+        basis2 = np.cross(normal, basis1)
+        basis2 = basis2 / np.linalg.norm(basis2)  # 归一化
+        
+        # 投影到这两个基向量上得到2D坐标
+        points_2d = np.column_stack([
+            np.dot(centered_points, basis1),
+            np.dot(centered_points, basis2)
+        ])
+        
+        print("使用法线方向正交投影")
+    else:
+        # 默认使用PCA方法
+        # 使用PCA方法找到主成分作为坐标轴
+        pca = PCA(n_components=2)
+        pca.fit(centered_points)
+        
+        # 获取前两个主成分作为2D坐标系的基
+        basis1 = pca.components_[0]
+        basis2 = pca.components_[1]
+        
+        # 投影到这两个基向量上得到2D坐标
+        points_2d = np.column_stack([
+            np.dot(centered_points, basis1),
+            np.dot(centered_points, basis2)
+        ])
+        print("使用PCA投影方法")
     
     print(f"成功将投影点转换为2D坐标")
     return points_2d
 
-def generate_projection_image(points_2d, output_path, dpi=300):
+def generate_projection_image(points_2d, output_path, dpi=600, labels=None, vertices=None, highlight_teeth=False):
     """
     生成投影的二维图像并保存为PNG
     :param points_2d: 2D坐标点
     :param output_path: 输出文件路径
     :param dpi: 图像分辨率
+    :param labels: 顶点标签数组
+    :param vertices: 原始顶点数组
+    :param highlight_teeth: 是否加深特定牙齿的颜色
     """
     plt.figure(figsize=(10, 10), dpi=dpi, facecolor='white')
     
-    # 使用2D直方图进行密度渲染，呈现灰色效果
-    # 首先计算合适的bins数量
-    range_x = np.max(points_2d[:, 0]) - np.min(points_2d[:, 0])
-    range_y = np.max(points_2d[:, 1]) - np.min(points_2d[:, 1])
-    
-    # 根据点云密度动态调整bins数量
+    # 计算合适的bins数量
     bin_count = int(np.sqrt(len(points_2d)) * 0.5)
     bin_count = max(50, min(bin_count, 500))  # 设置合理范围
     
-    # 创建2D直方图
-    H, xedges, yedges = np.histogram2d(
-        points_2d[:, 0], 
-        points_2d[:, 1], 
-        bins=bin_count,
-        density=True
-    )
+    # 定义需要加深颜色的特定牙齿标签
+    highlighted_tooth_labels = [14, 15, 16, 17, 24, 25, 26, 27]
     
-    # 使用灰度颜色映射，反向显示（高密度区域更亮）
-    plt.imshow(H.T, 
-              origin='lower', 
-              cmap='gray_r',  # 反向灰度图
-              interpolation='bilinear',
-              extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
+    if highlight_teeth and labels is not None and vertices is not None:
+        # 确保只处理非零标签的顶点（牙齿顶点）
+        tooth_mask = labels != 0
+        
+        # 先创建基础图像（所有牙齿），确保背景一致性
+        H_base, xedges, yedges = np.histogram2d(
+            points_2d[tooth_mask, 0], 
+            points_2d[tooth_mask, 1], 
+            bins=bin_count,
+            density=True
+        )
+        
+        # 使用反向灰度显示所有牙齿（高密度区域更亮）
+        plt.imshow(H_base.T, 
+                  origin='lower', 
+                  cmap='gray_r', 
+                  interpolation='bilinear',
+                  extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
+        
+        # 分离需要加深的牙齿顶点
+        highlighted_mask = np.isin(labels, highlighted_tooth_labels) & tooth_mask
+        
+        if np.any(highlighted_mask):
+            # 为加深牙齿创建单独的直方图
+            H_highlighted, _, _ = np.histogram2d(
+                points_2d[highlighted_mask, 0], 
+                points_2d[highlighted_mask, 1], 
+                bins=bin_count,
+                range=[[xedges[0], xedges[-1]], [yedges[0], yedges[-1]]],
+                density=True
+            )
+            
+            # 创建一个掩码，只保留有加深牙齿点的区域
+            mask = H_highlighted > 0
+            
+            # 在这些区域上叠加更深的颜色（使用正常灰度使高密度区域更暗）
+            # 只在有加深牙齿的区域叠加，避免黑色矩形背景
+            plt.imshow(H_highlighted.T, 
+                      origin='lower', 
+                      cmap='gray',  # 正常灰度（非反向），使高密度区域更暗
+                      alpha=0.6,    # 半透明叠加，保持基础图像可见
+                      interpolation='bilinear',
+                      extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
+    else:
+        # 标准处理：所有点使用相同的灰度
+        # 创建2D直方图
+        H, xedges, yedges = np.histogram2d(
+            points_2d[:, 0], 
+            points_2d[:, 1], 
+            bins=bin_count,
+            density=True
+        )
+        
+        # 使用灰度颜色映射，反向显示（高密度区域更亮）
+        plt.imshow(H.T, 
+                  origin='lower', 
+                  cmap='gray_r',  # 反向灰度图
+                  interpolation='bilinear',
+                  extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
     
     # 设置坐标轴范围，使图像居中
+    range_x = np.max(points_2d[:, 0]) - np.min(points_2d[:, 0])
+    range_y = np.max(points_2d[:, 1]) - np.min(points_2d[:, 1])
     margin = max(range_x, range_y) * 0.1
     x_min, x_max = np.min(points_2d[:, 0]) - margin, np.max(points_2d[:, 0]) + margin
     y_min, y_max = np.min(points_2d[:, 1]) - margin, np.max(points_2d[:, 1]) + margin
@@ -297,40 +374,154 @@ def generate_projection_image(points_2d, output_path, dpi=300):
     plt.close()
     
     print(f"成功生成二维投影图像并保存到: {output_path}")
+    if highlight_teeth:
+        print(f"已加深标签为 {highlighted_tooth_labels} 的牙齿")
 
+
+def find_matching_json(base_name, json_folder):
+    """
+    查找与3D模型匹配的JSON文件
+    :param base_name: 模型文件名（不含扩展名）
+    :param json_folder: JSON文件夹路径
+    :return: 匹配的JSON文件路径，如果未找到则返回None
+    """
+    # 尝试直接匹配
+    for file in os.listdir(json_folder):
+        if file.endswith('.json'):
+            # 检查文件名是否包含基础文件名
+            if base_name.lower() in file.lower():
+                return os.path.join(json_folder, file)
+    
+    # 尝试更宽松的匹配（去掉特殊字符）
+    import re
+    base_name_clean = re.sub(r'[^a-zA-Z0-9]', '', base_name).lower()
+    
+    for file in os.listdir(json_folder):
+        if file.endswith('.json'):
+            file_clean = re.sub(r'[^a-zA-Z0-9]', '', file).lower()
+            # 检查清理后的文件名是否包含清理后的基础文件名
+            if base_name_clean in file_clean:
+                return os.path.join(json_folder, file)
+    
+    return None
 
 def main():
-    # 设置命令行参数解析
-    parser = argparse.ArgumentParser(description='基于牙齿分割结果生成颌平面投影图像')
-    parser.add_argument('--mesh_path', required=True, help='3D模型文件路径')
-    parser.add_argument('--json_path', required=True, help='分割结果JSON文件路径')
-    parser.add_argument('--dpi', type=int, default=300, help='输出图像分辨率')
-    args = parser.parse_args()
-    
-    print("===== 开始处理 ====")
-    print(f"模型文件: {args.mesh_path}")
-    print(f"分割结果: {args.json_path}")
-    print(f"输出分辨率: {args.dpi} DPI")
+    print("===== 颌平面投影图像生成工具 =====")
     
     try:
-        # 验证输入文件是否存在
-        if not os.path.isfile(args.mesh_path):
-            raise FileNotFoundError(f"3D模型文件不存在: {args.mesh_path}")
-        if not os.path.isfile(args.json_path):
-            raise FileNotFoundError(f"分割结果文件不存在: {args.json_path}")
+        # 确保输出目录存在
+        os.makedirs(JAWPLANE_DIR, exist_ok=True)
+        
+        # 获取AlignedMeshes目录中的OBJ文件列表
+        if not os.path.exists(ALIGNED_MESHES_DIR):
+            raise FileNotFoundError(f"AlignedMeshes目录不存在: {ALIGNED_MESHES_DIR}")
+        
+        obj_files = [f for f in os.listdir(ALIGNED_MESHES_DIR) if f.lower().endswith('.obj')]
+        if not obj_files:
+            raise FileNotFoundError(f"AlignedMeshes目录中没有找到OBJ文件")
+        
+        print("可用的3D模型文件:")
+        for i, obj_file in enumerate(obj_files, 1):
+            print(f"{i}. {obj_file}")
+        
+        # 让用户选择一个模型文件
+        while True:
+            try:
+                choice = int(input("请输入要处理的模型文件编号: ")) - 1
+                if 0 <= choice < len(obj_files):
+                    selected_obj = obj_files[choice]
+                    break
+                else:
+                    print("无效的选择，请重新输入")
+            except ValueError:
+                print("请输入有效的数字")
+        
+        # 构建模型文件和对应的JSON文件路径
+        mesh_path = os.path.join(ALIGNED_MESHES_DIR, selected_obj)
+        base_name = os.path.splitext(selected_obj)[0]
+        
+        # 查找匹配的JSON文件
+        json_path = find_matching_json(base_name, RESULT_DIR)
+        if not json_path:
+            # 如果找不到匹配的JSON文件，让用户从列表中选择
+            json_files = [f for f in os.listdir(RESULT_DIR) if f.lower().endswith('.json')]
+            if not json_files:
+                raise FileNotFoundError(f"ResultJson目录中没有找到JSON文件")
+            
+            print("\n未找到自动匹配的JSON文件，请手动选择:")
+            for i, json_file in enumerate(json_files, 1):
+                print(f"{i}. {json_file}")
+            
+            while True:
+                try:
+                    json_choice = int(input("请输入要使用的JSON文件编号: ")) - 1
+                    if 0 <= json_choice < len(json_files):
+                        json_path = os.path.join(RESULT_DIR, json_files[json_choice])
+                        break
+                    else:
+                        print("无效的选择，请重新输入")
+                except ValueError:
+                    print("请输入有效的数字")
+        
+        print(f"\n已选择的文件:")
+        print(f"模型文件: {selected_obj}")
+        print(f"分割结果: {os.path.basename(json_path)}")
+        
+        # 显示投影方法菜单
+        print("\n===== 投影方法选择 =====")
+        print("1. PCA投影 (主成分分析)")
+        print("   适用情形: 当需要保持数据的主要特征和分布时，PCA投影能够自动找到数据变化最大的方向，")
+        print("   使投影后的图像更好地展示牙齿的整体形态和结构关系。")
+        print("2. 法线方向投影")
+        print("   适用情形: 当需要沿着颌平面法线方向进行严格的正交投影时，这种方法能够确保投影")
+        print("   方向与颌平面垂直，对于需要精确测量或保持特定方向关系的应用更为适合。")
+        
+        # 让用户选择投影方法
+        while True:
+            try:
+                proj_choice = int(input("请输入投影方法编号 (1/2): "))
+                if proj_choice == 1:
+                    projection_type = 'pca'
+                    break
+                elif proj_choice == 2:
+                    projection_type = 'normal'
+                    break
+                else:
+                    print("请输入1或2")
+            except ValueError:
+                print("请输入有效的数字")
+        
+        # 询问是否需要加深特定牙齿
+        while True:
+            highlight_input = input("\n是否需要加深特定牙齿？(Y/N): ").strip().upper()
+            if highlight_input in ['Y', 'N']:
+                highlight_teeth = (highlight_input == 'Y')
+                break
+            else:
+                print("请输入Y或N")
+        
+        if highlight_teeth:
+            print("将加深标签为14-17,24-27的牙齿")
+        
+        # 设置输出分辨率
+        dpi = 600  # 默认分辨率
+        
+        print("\n===== 开始处理 =====")
+        print(f"输出分辨率: {dpi} DPI")
+        print(f"投影类型: {projection_type}")
         
         # 加载模型
-        mesh = load_mesh(args.mesh_path)
+        mesh = load_mesh(mesh_path)
         
         # 加载分割结果
-        labels = load_segmentation_result(args.json_path)
+        labels = load_segmentation_result(json_path)
         
         # 验证顶点和标签数量是否匹配
         if len(labels) != len(mesh.vertices):
             raise ValueError(f"顶点数量与标签数量不匹配: {len(mesh.vertices)}个顶点, {len(labels)}个标签")
         
         # 识别关键点
-        p1, p2, p3 = find_tooth_keypoints(mesh, labels, args.mesh_path)
+        p1, p2, p3 = find_tooth_keypoints(mesh, labels, mesh_path)
         
         # 生成平面
         a, b, c, d, normal = calculate_plane_equation(p1, p2, p3)
@@ -338,44 +529,53 @@ def main():
         # 筛选出牙列顶点
         tooth_vertices = filter_tooth_vertices(mesh.vertices, labels)
         
+        # 获取牙列顶点的标签
+        tooth_labels_indices = labels != 0
+        tooth_labels_subset = labels[tooth_labels_indices]
+        
         # 投影牙列顶点到平面
         projected_points = project_points_to_plane(tooth_vertices, a, b, c, d, normal)
         
         # 转换为2D坐标
-        points_2d = project_to_2d(projected_points, normal)
+        points_2d = project_to_2d(projected_points, normal, projection_type)
         
-        # 生成输出文件名
-        base_filename = os.path.splitext(os.path.basename(args.mesh_path))[0]
-        output_path = os.path.join(JAWPLANE_DIR, f'{base_filename}_jawplane.png')
+        # 生成输出文件名，包含投影类型信息和是否加深牙齿的信息
+        base_filename = os.path.splitext(os.path.basename(mesh_path))[0]
+        projection_suffix = projection_type
+        highlight_suffix = '_highlighted' if highlight_teeth else ''
+        output_path = os.path.join(JAWPLANE_DIR, f'{base_filename}_jawplane_{projection_suffix}{highlight_suffix}.png')
         
         # 确保输出目录存在
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         
         # 生成并保存图像
-        generate_projection_image(points_2d, output_path, args.dpi)
+        generate_projection_image(points_2d, output_path, dpi, 
+                                labels=tooth_labels_subset, 
+                                vertices=tooth_vertices, 
+                                highlight_teeth=highlight_teeth)
         
-        print("===== 处理完成 ====")
+        print("\n===== 处理完成 =====")
         print(f"投影图像已保存至: {output_path}")
         
     except FileNotFoundError as e:
         print(f"错误: 文件未找到 - {str(e)}")
         print("请检查文件路径是否正确")
-        exit(1)
     except ValueError as e:
         print(f"错误: 数据处理错误 - {str(e)}")
         print("请检查输入文件的格式和内容")
-        exit(1)
     except ImportError as e:
         print(f"错误: 缺少必要的依赖库 - {str(e)}")
         print("请运行: pip install numpy trimesh scipy matplotlib sklearn")
-        exit(1)
+    except KeyboardInterrupt:
+        print("\n操作已取消")
     except Exception as e:
         print(f"错误: 处理过程中发生未知错误 - {str(e)}")
         print("请检查输入文件和系统环境")
         import traceback
         print("详细错误信息:")
         traceback.print_exc()
-        exit(1)
+    finally:
+        input("\n按Enter键退出...")
 
 
 if __name__ == '__main__':
