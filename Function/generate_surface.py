@@ -6,8 +6,116 @@ from scipy.spatial import distance
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 from sklearn.decomposition import PCA
+from scipy.spatial import cKDTree
+from PIL import Image, ImageFilter, ImageFile
 
+# 设置PIL允许的最大图像像素限制，避免DecompressionBombError
+Image.MAX_IMAGE_PIXELS = None  # 允许任意大小的图像
 # 设置路径（云服务器路径）
+
+def calculate_gaussian_curvature(mesh, k_neighbors=10):
+    """
+    计算网格顶点的高斯曲率
+    :param mesh: 3D模型对象
+    :param k_neighbors: 用于曲率计算的最近邻数量
+    :return: 每个顶点的高斯曲率数组
+    """
+    vertices = mesh.vertices
+    n_vertices = len(vertices)
+    
+    # 构建KD树以快速查找最近邻
+    kdtree = cKDTree(vertices)
+    
+    # 初始化曲率数组
+    curvatures = np.zeros(n_vertices)
+    
+    # 为每个顶点计算曲率
+    for i in range(n_vertices):
+        # 查找k个最近邻
+        distances, indices = kdtree.query(vertices[i], k=k_neighbors+1)
+        neighbors = vertices[indices[1:]]  # 排除自身
+        
+        # 计算邻域中心和协方差矩阵
+        mean = np.mean(neighbors, axis=0)
+        centered = neighbors - mean
+        covariance = centered.T @ centered / (k_neighbors - 1)
+        
+        # 计算特征值（从协方差矩阵）
+        eigenvalues, _ = np.linalg.eigh(covariance)
+        eigenvalues = eigenvalues[::-1]  # 从大到小排序
+        
+        # 计算高斯曲率（特征值的乘积）
+        # 注意：这里使用简化的曲率近似计算
+        if eigenvalues[0] > 0 and eigenvalues[1] > 0 and eigenvalues[2] > 0:
+            curvatures[i] = eigenvalues[0] * eigenvalues[2] / eigenvalues[1]**2
+        else:
+            curvatures[i] = 0
+    
+    return curvatures
+
+def determine_tooth_orientation(tooth_vertices, jaw_type, tooth_label):
+    """
+    确定牙齿的方向（包括牙列方向和舌面方向）
+    :param tooth_vertices: 牙齿顶点
+    :param jaw_type: 上下颌类型
+    :param tooth_label: 牙齿标签
+    :return: (牙列方向向量, 舌面方向向量)
+    """
+    # 计算牙齿的中心和主轴方向（使用PCA）
+    pca = PCA(n_components=3)
+    pca.fit(tooth_vertices)
+    
+    # 主成分表示牙齿的主要延伸方向
+    main_axis = pca.components_[0]
+    
+    # 确定牙列方向（对于上下颌可能不同）
+    if jaw_type == 'upper':
+        # 上颌牙列通常在X-Z平面延伸
+        if abs(main_axis[0]) > abs(main_axis[2]):
+            dental_arch_dir = np.array([1, 0, 0]) * np.sign(main_axis[0])
+        else:
+            dental_arch_dir = np.array([0, 0, 1]) * np.sign(main_axis[2])
+    else:  # lower
+        # 下颌牙列通常在X-Z平面延伸
+        if abs(main_axis[0]) > abs(main_axis[2]):
+            dental_arch_dir = np.array([1, 0, 0]) * np.sign(main_axis[0])
+        else:
+            dental_arch_dir = np.array([0, 0, 1]) * np.sign(main_axis[2])
+    
+    # 确定舌面方向（基于上下颌和牙齿位置）
+    # 对于前牙，舌面通常朝向内侧（负值方向）
+    # 对于磨牙，舌面方向可能需要更复杂的判断
+    if tooth_label in [11, 21]:  # 切牙
+        if jaw_type == 'upper':
+            # 上颌切牙舌面通常朝向Y轴负方向
+            lingual_dir = np.array([0, -1, 0])
+        else:
+            # 下颌切牙舌面通常朝向Y轴正方向
+            lingual_dir = np.array([0, 1, 0])
+    elif tooth_label in [16, 26]:  # 磨牙
+        # 对于磨牙，舌面方向需要考虑牙齿在牙列中的位置
+        # 16是左上磨牙，26是右上磨牙
+        if jaw_type == 'upper':
+            if tooth_label == 16:  # 左上磨牙
+                lingual_dir = np.array([0, -1, 0]) + np.array([-1, 0, 0]) * 0.3
+            else:  # 26 右上磨牙
+                lingual_dir = np.array([0, -1, 0]) + np.array([1, 0, 0]) * 0.3
+        else:
+            if tooth_label == 16:  # 左下磨牙
+                lingual_dir = np.array([0, 1, 0]) + np.array([-1, 0, 0]) * 0.3
+            else:  # 26 右下磨牙
+                lingual_dir = np.array([0, 1, 0]) + np.array([1, 0, 0]) * 0.3
+    else:  # 其他牙齿
+        if jaw_type == 'upper':
+            lingual_dir = np.array([0, -1, 0])
+        else:
+            lingual_dir = np.array([0, 1, 0])
+    
+    # 归一化方向向量
+    dental_arch_dir = dental_arch_dir / np.linalg.norm(dental_arch_dir)
+    lingual_dir = lingual_dir / np.linalg.norm(lingual_dir)
+    
+    return dental_arch_dir, lingual_dir
 BASE_DIR = '/root/autodl-tmp/zac/ToothSeg'
 ALIGNED_MESHES_DIR = os.path.join(BASE_DIR, 'AlignedMeshes')  # 修改为AlignedMeshes目录
 RESULT_DIR = os.path.join(BASE_DIR, 'ResultJson')
@@ -101,11 +209,13 @@ def determine_jaw_type_from_filename(file_path):
 
 def find_tooth_keypoints(mesh, labels, mesh_path):
     """
-    识别左右中切牙和左右第一磨牙的最高点
+    识别特定牙齿的关键点：
+    - 对于11,21（中切牙）：识别最高点
+    - 对于16,26（磨牙）：识别舌侧前牙尖（通过高斯曲率和方向确定）
     :param mesh: 3D模型对象
     :param labels: 顶点标签数组
     :param mesh_path: 模型文件路径
-    :return: 三个关键点坐标
+    :return: 三个关键点坐标（中切牙中点、左磨牙舌侧前牙尖、右磨牙舌侧前牙尖）
     """
     vertices = mesh.vertices
     
@@ -137,11 +247,14 @@ def find_tooth_keypoints(mesh, labels, mesh_path):
     left_incisor_highest = left_incisor_vertices[left_incisor_highest_idx]
     right_incisor_highest = right_incisor_vertices[right_incisor_highest_idx]
     
+    print(f"左中切牙最高点坐标: {left_incisor_highest}")
+    print(f"右中切牙最高点坐标: {right_incisor_highest}")
+    
     # 计算中点1
     mid_point = (left_incisor_highest + right_incisor_highest) / 2
     print(f"中切牙中点坐标: {mid_point}")
     
-    # 找到左右第一磨牙的最高点
+    # 找到左右第一磨牙
     left_molar_vertices = vertices[labels == current_labels['first_molar_left']]
     right_molar_vertices = vertices[labels == current_labels['first_molar_right']]
     
@@ -151,17 +264,139 @@ def find_tooth_keypoints(mesh, labels, mesh_path):
         print(f"请根据上面显示的分割结果中的标签值修改 tooth_labels 字典中的映射")
         raise ValueError("无法找到第一磨牙顶点，请检查分割结果或更新标签映射")
     
-    # 第一磨牙最高点
-    left_molar_highest_idx = np.argmax(left_molar_vertices[:, 1])
-    right_molar_highest_idx = np.argmax(right_molar_vertices[:, 1])
+    # 计算高斯曲率以识别牙尖
+    curvatures = calculate_gaussian_curvature(mesh)
     
-    left_molar_highest = left_molar_vertices[left_molar_highest_idx]
-    right_molar_highest = right_molar_vertices[right_molar_highest_idx]
+    # 获取整个模型中顶点的全局索引
+    all_vertices = mesh.vertices
     
-    print(f"左第一磨牙最高点坐标: {left_molar_highest}")
-    print(f"右第一磨牙最高点坐标: {right_molar_highest}")
+    # 找到左磨牙的舌侧前牙尖
+    left_molar_indices = np.where(labels == current_labels['first_molar_left'])[0]
+    left_molar_curvatures = curvatures[left_molar_indices]
     
-    return mid_point, left_molar_highest, right_molar_highest
+    # 确定左磨牙的方向
+    left_molar_dental_arch_dir, left_molar_lingual_dir = determine_tooth_orientation(
+        left_molar_vertices, jaw_type, 16)  # 16是左上/左下第一磨牙
+    
+    # 根据高斯曲率找到牙尖候选点（高曲率值的点）
+    curvature_threshold = np.percentile(left_molar_curvatures, 90)  # 取前10%的高曲率点
+    candidate_indices = left_molar_indices[left_molar_curvatures > curvature_threshold]
+    candidate_vertices = all_vertices[candidate_indices]
+    
+    print(f"左磨牙找到 {len(candidate_vertices)} 个高曲率候选点")
+    
+    # 从候选点中选择符合舌侧前位置的点
+    if len(candidate_vertices) > 0:
+        # 计算每个候选点相对于牙齿中心的位置
+        left_molar_center = np.mean(left_molar_vertices, axis=0)
+        
+        # 对于左磨牙，前牙尖应该在牙列前方向且舌侧方向
+        best_score = -np.inf
+        left_molar_cusp = None
+        
+        for i, vertex in enumerate(candidate_vertices):
+            # 计算向量
+            vec_from_center = vertex - left_molar_center
+            vec_from_center = vec_from_center / np.linalg.norm(vec_from_center)
+            
+            # 计算前向得分（面向牙列前方）
+            # 对于左磨牙，前方通常是-Z方向或-X方向
+            if jaw_type == 'upper':
+                forward_dir = np.array([0, 0, -1])  # 假设Z轴指向后方
+            else:
+                forward_dir = np.array([0, 0, -1])
+            
+            forward_score = np.dot(vec_from_center, forward_dir)
+            
+            # 计算舌侧得分
+            lingual_score = np.dot(vec_from_center, left_molar_lingual_dir)
+            
+            # 综合得分（舌侧方向权重更高）
+            score = forward_score * 0.4 + lingual_score * 0.6
+            
+            # 同时优先选择较高的点
+            height_score = vertex[1] / np.max(all_vertices[:, 1])  # 归一化高度
+            score += height_score * 0.2
+            
+            if score > best_score:
+                best_score = score
+                left_molar_cusp = vertex
+        
+        if left_molar_cusp is None:
+            # 如果没有找到合适的点，回退到最高点
+            left_molar_highest_idx = np.argmax(left_molar_vertices[:, 1])
+            left_molar_cusp = left_molar_vertices[left_molar_highest_idx]
+    else:
+        # 如果没有高曲率候选点，回退到最高点
+        left_molar_highest_idx = np.argmax(left_molar_vertices[:, 1])
+        left_molar_cusp = left_molar_vertices[left_molar_highest_idx]
+    
+    print(f"左磨牙舌侧前牙尖坐标: {left_molar_cusp}")
+    
+    # 同理找到右磨牙的舌侧前牙尖
+    right_molar_indices = np.where(labels == current_labels['first_molar_right'])[0]
+    right_molar_curvatures = curvatures[right_molar_indices]
+    
+    # 确定右磨牙的方向
+    right_molar_dental_arch_dir, right_molar_lingual_dir = determine_tooth_orientation(
+        right_molar_vertices, jaw_type, 26)  # 26是右上/右下第一磨牙
+    
+    # 根据高斯曲率找到牙尖候选点
+    curvature_threshold = np.percentile(right_molar_curvatures, 90)  # 取前10%的高曲率点
+    candidate_indices = right_molar_indices[right_molar_curvatures > curvature_threshold]
+    candidate_vertices = all_vertices[candidate_indices]
+    
+    print(f"右磨牙找到 {len(candidate_vertices)} 个高曲率候选点")
+    
+    # 从候选点中选择符合舌侧前位置的点
+    if len(candidate_vertices) > 0:
+        # 计算每个候选点相对于牙齿中心的位置
+        right_molar_center = np.mean(right_molar_vertices, axis=0)
+        
+        # 对于右磨牙，前牙尖应该在牙列前方向且舌侧方向
+        best_score = -np.inf
+        right_molar_cusp = None
+        
+        for i, vertex in enumerate(candidate_vertices):
+            # 计算向量
+            vec_from_center = vertex - right_molar_center
+            vec_from_center = vec_from_center / np.linalg.norm(vec_from_center)
+            
+            # 计算前向得分（面向牙列前方）
+            if jaw_type == 'upper':
+                forward_dir = np.array([0, 0, -1])  # 假设Z轴指向后方
+            else:
+                forward_dir = np.array([0, 0, -1])
+            
+            forward_score = np.dot(vec_from_center, forward_dir)
+            
+            # 计算舌侧得分
+            lingual_score = np.dot(vec_from_center, right_molar_lingual_dir)
+            
+            # 综合得分（舌侧方向权重更高）
+            score = forward_score * 0.4 + lingual_score * 0.6
+            
+            # 同时优先选择较高的点
+            height_score = vertex[1] / np.max(all_vertices[:, 1])  # 归一化高度
+            score += height_score * 0.2
+            
+            if score > best_score:
+                best_score = score
+                right_molar_cusp = vertex
+        
+        if right_molar_cusp is None:
+            # 如果没有找到合适的点，回退到最高点
+            right_molar_highest_idx = np.argmax(right_molar_vertices[:, 1])
+            right_molar_cusp = right_molar_vertices[right_molar_highest_idx]
+    else:
+        # 如果没有高曲率候选点，回退到最高点
+        right_molar_highest_idx = np.argmax(right_molar_vertices[:, 1])
+        right_molar_cusp = right_molar_vertices[right_molar_highest_idx]
+    
+    print(f"右磨牙舌侧前牙尖坐标: {right_molar_cusp}")
+    
+    # 返回三个点：中切牙中点、左磨牙舌侧前牙尖、右磨牙舌侧前牙尖
+    return mid_point, left_molar_cusp, right_molar_cusp
 
 def calculate_plane_equation(p1, p2, p3):
     """
@@ -273,6 +508,68 @@ def project_to_2d(projected_points, normal, projection_type='pca'):
     print(f"成功将投影点转换为2D坐标")
     return points_2d
 
+def apply_sharpening(image_path, dpi):
+    """
+    对图像应用锐化处理
+    
+    :param image_path: 图像路径
+    :param dpi: 图像分辨率
+    """
+    try:
+        # 打开图像
+        img = Image.open(image_path)
+        
+        # 检查图像大小，对于特别大的图像，先降低分辨率再处理
+        width, height = img.size
+        total_pixels = width * height
+        max_pixels = 178956970  # PIL默认的安全限制
+        
+        if total_pixels > max_pixels:
+            # 计算缩放因子，将图像缩小到安全限制内
+            scale_factor = np.sqrt(max_pixels / total_pixels)
+            new_width = int(width * scale_factor)
+            new_height = int(height * scale_factor)
+            print(f"图像太大 ({total_pixels} 像素)，正在缩小到安全尺寸: {new_width}x{new_height}")
+            
+            # 先缩小图像
+            img = img.resize((new_width, new_height), Image.LANCZOS)
+            
+            # 应用锐化处理
+            if dpi > 1200:
+                img = img.filter(ImageFilter.SHARPEN)
+                img = img.filter(ImageFilter.SHARPEN)
+            elif dpi > 600:
+                img = img.filter(ImageFilter.SHARPEN)
+            else:
+                kernel = [0, -1, 0, -1, 5, -1, 0, -1, 0]
+                img = img.filter(ImageFilter.Kernel((3, 3), kernel, scale=1))
+            
+            # 保存缩小后的图像
+            img.save(image_path)
+            print(f"已对缩小后的图像应用锐化处理并保存: {image_path}")
+        else:
+            # 正常锐化处理流程
+            # 根据DPI动态调整锐化强度
+            if dpi > 1200:
+                # 高分辨率图像使用更强的锐化
+                img = img.filter(ImageFilter.SHARPEN)
+                img = img.filter(ImageFilter.SHARPEN)  # 应用两次锐化
+            elif dpi > 600:
+                # 中等分辨率使用标准锐化
+                img = img.filter(ImageFilter.SHARPEN)
+            else:
+                # 低分辨率使用轻微锐化
+                # 使用自定义锐化滤镜，强度较弱
+                kernel = [0, -1, 0, -1, 5, -1, 0, -1, 0]  # 简单锐化卷积核
+                img = img.filter(ImageFilter.Kernel((3, 3), kernel, scale=1))
+            
+            # 保存处理后的图像
+            img.save(image_path)
+            print(f"已对图像应用锐化处理: {image_path}")
+    except Exception as e:
+        print(f"锐化处理过程中出错: {str(e)}")
+        # 如果锐化失败，保持原始图像不变
+
 def generate_projection_image(points_2d, output_path, dpi=600, labels=None, vertices=None, highlight_teeth=False):
     """
     生成投影的二维图像并保存为PNG
@@ -283,11 +580,45 @@ def generate_projection_image(points_2d, output_path, dpi=600, labels=None, vert
     :param vertices: 原始顶点数组
     :param highlight_teeth: 是否加深特定牙齿的颜色
     """
-    plt.figure(figsize=(10, 10), dpi=dpi, facecolor='white')
+    # 根据DPI动态调整图像尺寸
+    # 基础尺寸
+    base_size = 10
+    # 根据DPI比例调整尺寸，但限制最大尺寸以避免内存问题
+    dpi_factor = dpi / 600.0
     
-    # 计算合适的bins数量
-    bin_count = int(np.sqrt(len(points_2d)) * 0.5)
-    bin_count = max(50, min(bin_count, 500))  # 设置合理范围
+    # 根据DPI设置不同的缩放策略
+    if dpi > 1200:
+        # 对于高分辨率，略微增加尺寸
+        scale_factor = 1.1  # 只增加10%
+    elif dpi > 600:
+        # 对于中等高分辨率，适度增加尺寸
+        scale_factor = 1.2  # 增加20%
+    else:
+        # 低分辨率保持接近原始比例
+        scale_factor = 1.0  # 基本不变
+    
+    figsize = (base_size * scale_factor, base_size * scale_factor)
+    print(f"使用的图像尺寸: {figsize}, DPI: {dpi}")
+    plt.figure(figsize=figsize, dpi=dpi, facecolor='white')
+    
+    # 计算合适的bins数量 - 改进版本
+    # 增加基础分箱数量，并根据DPI动态调整
+    base_bin_count = int(np.sqrt(len(points_2d)) * 1.0)  # 增加比例因子
+    # 根据DPI动态调整分箱数量
+    dpi_factor = dpi / 600.0  # 相对于600 DPI的比例
+    bin_count = int(base_bin_count * dpi_factor)
+    bin_count = max(100, min(bin_count, 1000))  # 扩大合理范围
+    print(f"使用的直方图分箱数量: {bin_count}")
+    
+    # 根据DPI选择插值方法
+    if dpi > 1200:
+        interpolation_method = 'lanczos'  # 最高质量，适合超高清图像
+    else:
+        interpolation_method = 'bicubic'  # 比bilinear质量更高
+    print(f"使用的插值方法: {interpolation_method}")
+    
+    # 设置对比度增强参数
+    contrast_factor = 0.1  # 对比度调整因子，值越小对比度越高
     
     # 定义需要加深颜色的特定牙齿标签
     highlighted_tooth_labels = [14, 15, 16, 17, 24, 25, 26, 27]
@@ -304,11 +635,16 @@ def generate_projection_image(points_2d, output_path, dpi=600, labels=None, vert
             density=True
         )
         
+        # 应用对比度增强 - 裁剪直方图的低和高百分位
+        H_base_min = np.percentile(H_base, contrast_factor * 100)
+        H_base_max = np.percentile(H_base, 100 - contrast_factor * 100)
+        
         # 使用反向灰度显示所有牙齿（高密度区域更亮）
         plt.imshow(H_base.T, 
                   origin='lower', 
                   cmap='gray_r', 
-                  interpolation='bilinear',
+                  interpolation=interpolation_method,
+                  vmin=H_base_min, vmax=H_base_max,  # 增强对比度
                   extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
         
         # 分离需要加深的牙齿顶点
@@ -316,25 +652,30 @@ def generate_projection_image(points_2d, output_path, dpi=600, labels=None, vert
         
         if np.any(highlighted_mask):
             # 为加深牙齿创建单独的直方图
-            H_highlighted, _, _ = np.histogram2d(
-                points_2d[highlighted_mask, 0], 
-                points_2d[highlighted_mask, 1], 
-                bins=bin_count,
-                range=[[xedges[0], xedges[-1]], [yedges[0], yedges[-1]]],
-                density=True
-            )
-            
-            # 创建一个掩码，只保留有加深牙齿点的区域
-            mask = H_highlighted > 0
-            
-            # 在这些区域上叠加更深的颜色（使用正常灰度使高密度区域更暗）
-            # 只在有加深牙齿的区域叠加，避免黑色矩形背景
-            plt.imshow(H_highlighted.T, 
-                      origin='lower', 
-                      cmap='gray',  # 正常灰度（非反向），使高密度区域更暗
-                      alpha=0.6,    # 半透明叠加，保持基础图像可见
-                      interpolation='bilinear',
-                      extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
+                H_highlighted, _, _ = np.histogram2d(
+                    points_2d[highlighted_mask, 0], 
+                    points_2d[highlighted_mask, 1], 
+                    bins=bin_count,
+                    range=[[xedges[0], xedges[-1]], [yedges[0], yedges[-1]]],
+                    density=True
+                )
+                
+                # 创建一个掩码，只保留有加深牙齿点的区域
+                mask = H_highlighted > 0
+                
+                # 对高亮区域也应用对比度增强
+                H_high_min = np.percentile(H_highlighted, contrast_factor * 100)
+                H_high_max = np.percentile(H_highlighted, 100 - contrast_factor * 100)
+                
+                # 在这些区域上叠加更深的颜色（使用正常灰度使高密度区域更暗）
+                # 只在有加深牙齿的区域叠加，避免黑色矩形背景
+                plt.imshow(H_highlighted.T, 
+                          origin='lower', 
+                          cmap='gray',  # 正常灰度（非反向），使高密度区域更暗
+                          alpha=0.6,    # 半透明叠加，保持基础图像可见
+                          interpolation=interpolation_method,
+                          vmin=H_high_min, vmax=H_high_max,  # 增强对比度
+                          extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
     else:
         # 标准处理：所有点使用相同的灰度
         # 创建2D直方图
@@ -345,11 +686,16 @@ def generate_projection_image(points_2d, output_path, dpi=600, labels=None, vert
             density=True
         )
         
+        # 应用对比度增强
+        H_min = np.percentile(H, contrast_factor * 100)
+        H_max = np.percentile(H, 100 - contrast_factor * 100)
+        
         # 使用灰度颜色映射，反向显示（高密度区域更亮）
         plt.imshow(H.T, 
                   origin='lower', 
                   cmap='gray_r',  # 反向灰度图
-                  interpolation='bilinear',
+                  interpolation=interpolation_method,
+                  vmin=H_min, vmax=H_max,  # 增强对比度
                   extent=[xedges[0], xedges[-1], yedges[0], yedges[-1]])
     
     # 设置坐标轴范围，使图像居中
@@ -372,6 +718,9 @@ def generate_projection_image(points_2d, output_path, dpi=600, labels=None, vert
     plt.tight_layout(pad=0)
     plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=dpi, facecolor='white')
     plt.close()
+    
+    # 应用图像锐化处理
+    apply_sharpening(output_path, dpi)
     
     print(f"成功生成二维投影图像并保存到: {output_path}")
     if highlight_teeth:
@@ -406,7 +755,7 @@ def find_matching_json(base_name, json_folder):
     return None
 
 def main():
-    print("===== 颌平面投影图像生成工具 =====")
+    print("===== 𬌗平面投影图像生成工具 =====")
     
     try:
         # 确保输出目录存在
@@ -504,11 +853,32 @@ def main():
             print("将加深标签为14-17,24-27的牙齿")
         
         # 设置输出分辨率
-        dpi = 600  # 默认分辨率
+        print("\n===== 分辨率选择 =====")
+        print("1. 600 DPI (标准质量)")
+        print("2. 1200 DPI (高质量)")
+        print("3. 2400 DPI (超高质量)")
+        
+        while True:
+            try:
+                dpi_choice = int(input("请输入分辨率选项 (1/2/3): "))
+                if dpi_choice == 1:
+                    dpi = 600
+                    break
+                elif dpi_choice == 2:
+                    dpi = 1200
+                    break
+                elif dpi_choice == 3:
+                    dpi = 2400
+                    break
+                else:
+                    print("请输入1、2或3")
+            except ValueError:
+                print("请输入有效的数字")
         
         print("\n===== 开始处理 =====")
         print(f"输出分辨率: {dpi} DPI")
         print(f"投影类型: {projection_type}")
+        print("使用新的关键点识别方法: 中切牙中点和磨牙舌侧前牙尖")
         
         # 加载模型
         mesh = load_mesh(mesh_path)
@@ -520,11 +890,22 @@ def main():
         if len(labels) != len(mesh.vertices):
             raise ValueError(f"顶点数量与标签数量不匹配: {len(mesh.vertices)}个顶点, {len(labels)}个标签")
         
-        # 识别关键点
-        p1, p2, p3 = find_tooth_keypoints(mesh, labels, mesh_path)
+        # 识别关键点：中切牙中点和磨牙舌侧前牙尖
+        incisor_midpoint, left_molar_point, right_molar_point = find_tooth_keypoints(mesh, labels, mesh_path)
         
-        # 生成平面
+        # 输出识别到的关键点信息
+        print(f"识别到的关键点：")
+        print(f"中切牙中点: {incisor_midpoint}")
+        print(f"左磨牙舌侧前牙尖: {left_molar_point}")
+        print(f"右磨牙舌侧前牙尖: {right_molar_point}")
+        
+        # 使用这三个点确定𬌗平面
+        p1, p2, p3 = incisor_midpoint, left_molar_point, right_molar_point
+        
+        # 生成𬌗平面
         a, b, c, d, normal = calculate_plane_equation(p1, p2, p3)
+        print(f"生成的𬌗平面方程: {a:.4f}x + {b:.4f}y + {c:.4f}z + {d:.4f} = 0")
+        print(f"平面法线方向: {normal}")
         
         # 筛选出牙列顶点
         tooth_vertices = filter_tooth_vertices(mesh.vertices, labels)
@@ -543,7 +924,7 @@ def main():
         base_filename = os.path.splitext(os.path.basename(mesh_path))[0]
         projection_suffix = projection_type
         highlight_suffix = '_highlighted' if highlight_teeth else ''
-        output_path = os.path.join(JAWPLANE_DIR, f'{base_filename}_jawplane_{projection_suffix}{highlight_suffix}.png')
+        output_path = os.path.join(JAWPLANE_DIR, f'{base_filename}_occlusal_plane_{projection_suffix}{highlight_suffix}.png')
         
         # 确保输出目录存在
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -556,6 +937,7 @@ def main():
         
         print("\n===== 处理完成 =====")
         print(f"投影图像已保存至: {output_path}")
+        print("使用新的关键点识别方法成功生成了基于中切牙中点和磨牙舌侧前牙尖的𬌗平面")
         
     except FileNotFoundError as e:
         print(f"错误: 文件未找到 - {str(e)}")
