@@ -216,4 +216,3 @@ def get_indexed_features(features, cropped_indexes):
     else:
         raise "someting unknwon type"
     return cropped_item_ls
-
