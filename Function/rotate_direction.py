@@ -196,7 +196,7 @@ def process_file(input_file):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='三维义齿模型方向旋转工具 (从DenoisedOBJ读取)')
+    parser = argparse.ArgumentParser(description='三维义齿模型方向旋转工具 (从ConvertedOBJ读取)')
     parser.add_argument('--input', type=str, help='输入模型文件名')
     parser.add_argument('--all', action='store_true', help='处理所有OBJ文件')
     args = parser.parse_args()
