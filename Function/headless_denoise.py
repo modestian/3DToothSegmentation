@@ -104,8 +104,8 @@ def process_file(file_path, output_dir, args):
     output_path = os.path.join(output_dir, output_file_name)
     
     try:
-        # 导出时包含法线
-        mesh.export(output_path, include_normals=True)
+        # 导出时包含法线，设置成false
+        mesh.export(output_path, include_normals=False)
         logger.info(f'保存成功: {output_path}')
         return True
     except Exception as e:
