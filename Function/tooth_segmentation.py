@@ -288,6 +288,7 @@ def main():
         converted_files.append((obj_file, model_file))
         print(f"\r  [{Style.GREEN}OK{Style.ENDC}] 处理: {fname:<40} -> OBJ Ready")
     
+    '''
     # ----------------------------
     # 第二阶段：去噪 (Denoising)
     # ----------------------------
@@ -304,6 +305,7 @@ def main():
     except subprocess.CalledProcessError as e:
         log_error("去噪脚本执行失败，将使用原始文件继续。")
         if e.stderr: print(f"{Style.FAIL}{e.stderr}{Style.ENDC}")
+    '''
 
     # ----------------------------
     # 第三阶段：方向对齐 (Alignment)
@@ -328,22 +330,28 @@ def main():
     log_section("4. 分割推理 (Inference)")
     
     for i, (converted_file, original_file) in enumerate(converted_files):
-        base_name = os.path.basename(original_file).split('.')[0]
-        output_file = os.path.join(save_dir, f"{base_name}_results.json")
-        
         # 寻找最佳输入源
         aligned_file_name = os.path.basename(converted_file)
         base_aligned_name = os.path.splitext(aligned_file_name)[0] + "_aligned.obj"
         aligned_file = os.path.join(aligned_meshes_dir, base_aligned_name)
         
+        # 检查是否存在对齐文件
         if os.path.exists(aligned_file):
             segmentation_file = aligned_file
             src_type = "Aligned"
+            # 使用对齐文件名作为JSON基础名
+            json_base_name = os.path.splitext(base_aligned_name)[0]
         else:
             segmentation_file = converted_file
             src_type = "RawConv"
+            # 回退到原始文件名
+            json_base_name = os.path.basename(original_file).split('.')[0]
+        
+        output_file = os.path.join(save_dir, f"{json_base_name}_results.json")
             
-        print(f"  [{i+1}/{len(converted_files)}] 正在推理: {Style.BOLD}{base_name}{Style.ENDC} ({src_type})...")
+        # 使用适当的名称显示
+        display_name = os.path.basename(original_file).split('.')[0]
+        print(f"  [{i+1}/{len(converted_files)}] 正在推理: {Style.BOLD}{display_name}{Style.ENDC} ({src_type})...")
         
         try:
             start_time = time.time()
@@ -369,16 +377,24 @@ def main():
     print("=" * 20 + " LINUX 可视化与投影指令 " + "=" * 20)
     
     for converted_file, original_file in converted_files:
-        base_name = os.path.basename(original_file).split('.')[0]
-        json_output = os.path.join(save_dir, f"{base_name}_results.json")
+        aligned_file_name = os.path.basename(converted_file)
+        base_aligned_name = os.path.splitext(aligned_file_name)[0] + "_aligned.obj"
+        aligned_file = os.path.join(aligned_meshes_dir, base_aligned_name)
+        
+        # 根据使用的文件类型决定JSON文件名
+        if os.path.exists(aligned_file):
+            # 使用对齐文件名作为JSON基础名
+            json_base_name = os.path.splitext(base_aligned_name)[0]
+        else:
+            # 回退到原始文件名
+            json_base_name = os.path.basename(original_file).split('.')[0]
+        
+        json_output = os.path.join(save_dir, f"{json_base_name}_results.json")
         
         if os.path.exists(json_output):
-            aligned_file_name = os.path.basename(converted_file)
-            base_aligned_name = os.path.splitext(aligned_file_name)[0] + "_aligned.obj"
-            
             # 构建云服务器上的路径
             cloud_aligned_mesh = f"/root/autodl-tmp/zac/ToothSeg/AlignedMeshes/{base_aligned_name}"
-            cloud_json_path = f"/root/autodl-tmp/zac/ToothSeg/ResultJson/{base_name}_results.json"
+            cloud_json_path = f"/root/autodl-tmp/zac/ToothSeg/ResultJson/{json_base_name}_results.json"
             cloud_output_ply = f"/root/autodl-tmp/zac/ToothSeg/{base_name}_colored_model.ply"
             
             print(f"\n[ 文件: {base_name} ]")
