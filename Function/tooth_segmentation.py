@@ -288,7 +288,6 @@ def main():
         converted_files.append((obj_file, model_file))
         print(f"\r  [{Style.GREEN}OK{Style.ENDC}] 处理: {fname:<40} -> OBJ Ready")
     
-    '''
     # ----------------------------
     # 第二阶段：去噪 (Denoising)
     # ----------------------------
@@ -305,7 +304,6 @@ def main():
     except subprocess.CalledProcessError as e:
         log_error("去噪脚本执行失败，将使用原始文件继续。")
         if e.stderr: print(f"{Style.FAIL}{e.stderr}{Style.ENDC}")
-    '''
 
     # ----------------------------
     # 第三阶段：方向对齐 (Alignment)
@@ -381,13 +379,16 @@ def main():
         base_aligned_name = os.path.splitext(aligned_file_name)[0] + "_aligned.obj"
         aligned_file = os.path.join(aligned_meshes_dir, base_aligned_name)
         
+        # 定义原始文件的基本名称
+        base_name = os.path.basename(original_file).split('.')[0]
+        
         # 根据使用的文件类型决定JSON文件名
         if os.path.exists(aligned_file):
             # 使用对齐文件名作为JSON基础名
             json_base_name = os.path.splitext(base_aligned_name)[0]
         else:
             # 回退到原始文件名
-            json_base_name = os.path.basename(original_file).split('.')[0]
+            json_base_name = base_name
         
         json_output = os.path.join(save_dir, f"{json_base_name}_results.json")
         
@@ -403,6 +404,9 @@ def main():
             print(f"  --mesh_path \"{cloud_aligned_mesh}\" \\")
             print(f"  --pred_json_path \"{cloud_json_path}\" \\")
             print(f"  --output_file \"{cloud_output_ply}\"")
+            
+            print("# 2.生成纹理投影：python direct_obj_projection.py")
+            print("# 3.生成深度：python depth_map_generate.py")
 
 if __name__ == "__main__":
     main()

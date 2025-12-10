@@ -294,35 +294,6 @@ def generate_texture_projection(projection_result, output_path, dpi=600):
     
     print(f"纹理投影图像已保存至: {output_path}")
 
-def generate_depth_map_optimized(projection_result, output_path, dpi=600):
-    """
-    生成深度图 (使用插值法或者散点图，比直方图更平滑)
-    """
-    points_2d = projection_result['points_2d']
-    z_coords = projection_result['z_coords'] # 原始所有点的深度
-    
-    # 仅使用可见面的顶点来绘制深度图，避免干扰
-    visible_faces = projection_result['faces']
-    visible_indices = np.unique(visible_faces.flatten())
-    
-    valid_x = points_2d[visible_indices, 0]
-    valid_y = points_2d[visible_indices, 1]
-    valid_z = z_coords[visible_indices]
-    
-    plt.figure(figsize=(10, 10), dpi=dpi, facecolor='black') # 背景黑
-    
-    # 使用三角剖分插值绘制平滑深度图
-    plt.tricontourf(valid_x, valid_y, valid_z, levels=256, cmap='gray')
-    
-    plt.gca().set_aspect('equal')
-    plt.axis('off')
-    
-    plt.tight_layout(pad=0)
-    plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=dpi)
-    plt.close()
-    
-    print(f"深度图已保存至: {output_path}")
-
 def main():
     print("===== OBJ模型解剖学投影工具 (优化版) =====")
     
@@ -421,10 +392,7 @@ def main():
         texture_output = os.path.join(JAWPLANE_DIR, f"{base_name}_texture_projection.png")
         generate_texture_projection(projection_result, texture_output, dpi=600)
 
-        depth_output = os.path.join(JAWPLANE_DIR, f"{base_name}_depth_map.png")
-        generate_depth_map_optimized(projection_result, depth_output, dpi=600)
-
-        print("\n===== 全部完成 =====")
+        print("\n===== 完成𬌗平面投影（附带纹理） =====")
 
     except Exception as e:
         print(f"\n错误: {str(e)}")
