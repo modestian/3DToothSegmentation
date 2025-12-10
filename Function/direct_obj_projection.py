@@ -4,8 +4,7 @@ import os
 import json
 import matplotlib.pyplot as plt
 from matplotlib.patches import Polygon
-from matplotlib.collections import PatchCollection
-from scipy.spatial import distance
+from matplotlib.collections import PatchCollection, PolyCollection
 from PIL import Image
 
 # 设置PIL允许的最大图像像素限制
@@ -134,14 +133,13 @@ def find_matching_json(base_name, json_folder):
                 return os.path.join(json_folder, file)
     return None
 
-def project_mesh_anatomical(mesh, plane_params, keypoints, labels=None, project_only_teeth=False):
+def project_mesh_perspective_texture(mesh, plane_params, keypoints, labels=None, project_only_teeth=False, 
+                                     focal_length=800, camera_distance=200):
     """
-    [核心优化] 基于解剖学标志点的投影算法
-    1. 建立稳定的局部坐标系 (不再使用PCA)
-    2. 执行背面剔除 (Back-face Culling)
-    3. 执行深度排序 (Z-sorting)
+    [修改后] 基于透视投影的纹理投影算法
+    相机参数：距离 200mm, 焦距 800
     """
-    a, b, c, d, normal = plane_params
+    _, _, _, _, normal = plane_params
     incisor, l_molar, r_molar = keypoints
     
     vertices = mesh.vertices
@@ -150,139 +148,136 @@ def project_mesh_anatomical(mesh, plane_params, keypoints, labels=None, project_
     
     # 根据选择过滤只包含牙列的面
     if project_only_teeth and labels is not None:
-        # 牙列顶点标记 (非零标签)
         tooth_vertices_mask = labels != 0
-        
-        # 找到所有至少包含一个牙列顶点的面
-        # 检查面的每个顶点是否属于牙列
         faces_mask = np.any(tooth_vertices_mask[faces], axis=1)
-        
-        # 过滤面
         faces = faces[faces_mask]
         face_normals = face_normals[faces_mask]
-        
         print(f"牙列过滤: 原始面数 {len(mesh.faces)} -> 牙列面数 {len(faces)}")
     
     # --- 1. 构建解剖学局部坐标系 ---
-    # 原点：切牙中点
-    origin = incisor
+    origin = incisor # 原点
+    z_axis_world = normal # 𬌗平面法线 (也是相机观察方向的反方向)
     
-    # Z轴：𬌗平面法线
-    z_axis = normal
-    
-    # Y轴初步：从切牙指向双侧磨牙中点的方向（即前后方向）
     molar_midpoint = (l_molar + r_molar) / 2
     y_axis_rough = molar_midpoint - incisor
     y_axis_rough = y_axis_rough / np.linalg.norm(y_axis_rough)
     
-    # X轴：Z轴 叉乘 Y轴 (右手法则)
-    x_axis = np.cross(y_axis_rough, z_axis)
-    x_axis = x_axis / np.linalg.norm(x_axis)
+    x_axis_world = np.cross(y_axis_rough, z_axis_world)
+    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
     
-    # 修正Y轴：确保由Z和X正交生成
-    y_axis = np.cross(z_axis, x_axis)
-    y_axis = y_axis / np.linalg.norm(y_axis)
+    y_axis_world = np.cross(z_axis_world, x_axis_world)
+    y_axis_world = y_axis_world / np.linalg.norm(y_axis_world)
     
-    print("构建解剖学坐标系完成")
+    # --- 2. 设置相机 ---
+    # 相机放置在平面上方 200mm 处
+    camera_pos = origin + z_axis_world * camera_distance
     
-    # --- 2. 将所有顶点转换到局部坐标系 ---
-    # V_local = (V_world - Origin) dot Basis
-    vec_from_origin = vertices - origin
+    # --- 3. 坐标变换 (World -> Camera View Space) ---
+    vec_cam_to_vertex = vertices - camera_pos
     
-    # 计算新的坐标
-    x_coords = np.dot(vec_from_origin, x_axis)
-    y_coords = np.dot(vec_from_origin, y_axis)
-    z_coords = np.dot(vec_from_origin, z_axis) # 这里z_coords实际上就是深度
+    # 投影到相机坐标轴
+    # Cam Right = X world
+    # Cam Up    = Y world
+    # Cam Fwd   = -Z world (看向下方)
     
-    projected_points_2d = np.column_stack((x_coords, y_coords))
+    x_cam = np.dot(vec_cam_to_vertex, x_axis_world)
+    y_cam = np.dot(vec_cam_to_vertex, y_axis_world)
+    z_cam = np.dot(vec_cam_to_vertex, -z_axis_world) # 深度(距离相机的距离)
     
-    # --- 3. 背面剔除 (Back-face Culling) ---
-    # 只有法线方向与投影平面法线夹角小于90度的面才可见
-    # 即 dot(face_normal, plane_normal) > 0
-    # 注意：取决于法线方向定义，如果是指向外部，我们看的是迎面，点积应为正(或负，视坐标系而定)
-    # 这里假设我们看的是模型的"上面"，法线也指向上，所以点积应接近1
+    # --- 4. 透视投影 (Perspective Divide) ---
+    # 避免除以零或相机背后的点
+    valid_depth_mask = z_cam > 1.0
     
-    # 为了稳健，我们保留 dot > -0.2 的面 (允许稍微一点侧面，防止边缘破损)
-    face_dots = np.dot(face_normals, normal)
-    visible_mask = face_dots > -0.1 
+    u_coords = np.zeros_like(x_cam)
+    v_coords = np.zeros_like(y_cam)
+    
+    # 透视公式: u = f * x / z
+    u_coords[valid_depth_mask] = focal_length * (x_cam[valid_depth_mask] / z_cam[valid_depth_mask])
+    v_coords[valid_depth_mask] = focal_length * (y_cam[valid_depth_mask] / z_cam[valid_depth_mask])
+    
+    projected_points_2d = np.column_stack((u_coords, v_coords))
+    
+    # --- 5. 光照与剔除计算 ---
+    # 计算面法线与相机方向(-Z_world)的点积
+    # dot(face_normal, -z_axis_world)
+    # 这等同于 -dot(face_normal, z_axis_world)
+    # 在原代码中 face_dots = dot(face_normal, normal) 即 dot(face_normal, z_axis_world)
+    # 所以面向相机的面，其 normal 与 z_axis_world 的夹角应小于 90度 (dot > 0)
+    # 原逻辑是 face_dots > -0.1
+    
+    # 我们需要变换面法线到相机视角吗？不需要，点积在世界坐标系算是一样的。
+    face_dots = np.dot(face_normals, z_axis_world)
+    
+    # 背面剔除
+    visible_mask = face_dots > -0.2
     
     visible_faces = faces[visible_mask]
-    visible_face_dots = face_dots[visible_mask] # 用于计算颜色
+    visible_face_dots = face_dots[visible_mask]
     
-    print(f"背面剔除: 原始面数 {len(faces)} -> 可见面数 {len(visible_faces)}")
+    # --- 6. 深度排序 (Painter's Algorithm) ---
+    # 使用 z_cam (距离相机的距离) 进行排序
+    d0 = z_cam[visible_faces[:, 0]]
+    d1 = z_cam[visible_faces[:, 1]]
+    d2 = z_cam[visible_faces[:, 2]]
+    face_depths = (d0 + d1 + d2) / 3.0
     
-    # --- 4. 深度排序 (Painter's Algorithm) ---
-    # 计算每个可见面的中心点深度
-    # 面中心 = 三个顶点的平均值
-    v0 = z_coords[visible_faces[:, 0]]
-    v1 = z_coords[visible_faces[:, 1]]
-    v2 = z_coords[visible_faces[:, 2]]
-    face_depths = (v0 + v1 + v2) / 3.0
-    
-    # argsort是从小到大，我们通常先画远的(Z值小的/负的)再画近的，或者反之
-    # 假设Z轴指向上方，看到的牙齿表面Z值较高。我们应该从低画到高。
-    # 根据坐标系构建，Z轴是平面法线。投影是俯视。
-    # 应该先画底下的(Depth小)，再画上面的(Depth大)
-    sort_indices = np.argsort(face_depths)
+    # 从远到近绘制 (大深度 -> 小深度)
+    sort_indices = np.argsort(face_depths)[::-1]
     
     sorted_faces = visible_faces[sort_indices]
     sorted_dots = visible_face_dots[sort_indices]
     
     return {
         'points_2d': projected_points_2d,
-        'faces': sorted_faces,         # 已排序的面
-        'face_dots': sorted_dots,      # 对应的法线夹角值(用于颜色)
-        'depths': face_depths[sort_indices],
-        'z_coords': z_coords           # 用于生成深度图
+        'faces': sorted_faces,
+        'face_dots': sorted_dots  # 保持原有的光照计算方式
     }
 
-def generate_texture_projection(projection_result, output_path, dpi=600):
+def generate_texture_projection_perspective(projection_result, output_path, dpi=600):
     """
-    绘制排序后的面片
+    绘制排序后的面片 (透视版)
     """
     points_2d = projection_result['points_2d']
     faces = projection_result['faces']
     face_dots = projection_result['face_dots']
     
-    # 设置图像尺寸
     figsize = (10, 10)
     plt.figure(figsize=figsize, dpi=dpi, facecolor='white')
     
-    # 颜色映射: 根据法线夹角生成明暗 (简单的光照模拟)
-    # dot范围理论[-1, 1], 可见部分是[-0.1, 1]. 归一化到颜色
+    # 颜色映射
     colors = face_dots
-    # 稍微调整对比度
     colors = np.clip(colors, 0, 1)
     
-    patches = []
-    
-    # 构建多边形列表
-    # 由于已经排序，matplotlib add_collection 会保持顺序吗？
-    # PatchCollection 自身不保证绘制顺序与添加顺序一致，除非 match_original=True 或者手动一个个画
-    # 为了效率使用 Collection，但为了正确性需要验证。
-    # Matplotlib Collection 通常按列表顺序绘制。
-    
-    for face in faces:
-        face_points = points_2d[face]
-        polygon = Polygon(face_points, closed=True)
-        patches.append(polygon)
-    
-    # 创建集合
-    p = PatchCollection(patches, cmap='gray', alpha=1.0, linewidths=0.0) # alpha=1.0 不透明，防止混乱
-    p.set_array(colors) # 设置颜色值
-    p.set_clim(0.2, 1.0) # 设置颜色范围，避免太黑
+    # 准备顶点数据用于 PolyCollection
+    polys_verts = points_2d[faces]
     
     ax = plt.gca()
-    ax.add_collection(p)
+    
+    # 使用 PolyCollection (比 PatchCollection + Polygon 循环快得多)
+    # 设置 linewidths=0.5 和 edgecolors 与面颜色一致，可以消除透视下的微小缝隙
+    collection = PolyCollection(
+        polys_verts, 
+        cmap='gray', 
+        array=colors,
+        edgecolors='face', # 边缘颜色同面颜色
+        linewidths=0.2,    # 稍微填充缝隙
+        antialiaseds=True,
+        rasterized=True
+    )
+    
+    collection.set_clim(0.2, 1.0) # 设置颜色范围
+    ax.add_collection(collection)
     
     # 自动缩放坐标轴
-    x_data = points_2d[faces.flatten(), 0]
-    y_data = points_2d[faces.flatten(), 1]
+    all_x = polys_verts[:, :, 0].flatten()
+    all_y = polys_verts[:, :, 1].flatten()
     
-    # 增加一点边距
-    margin = 5
-    plt.xlim(x_data.min() - margin, x_data.max() + margin)
-    plt.ylim(y_data.min() - margin, y_data.max() + margin)
+    x_range = all_x.max() - all_x.min()
+    y_range = all_y.max() - all_y.min()
+    margin = max(x_range, y_range) * 0.05
+    
+    ax.set_xlim(all_x.min() - margin, all_x.max() + margin)
+    ax.set_ylim(all_y.min() - margin, all_y.max() + margin)
     
     plt.gca().set_aspect('equal')
     plt.axis('off')
@@ -292,10 +287,10 @@ def generate_texture_projection(projection_result, output_path, dpi=600):
     plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=dpi)
     plt.close()
     
-    print(f"纹理投影图像已保存至: {output_path}")
+    print(f"透视纹理投影图像已保存至: {output_path}")
 
 def main():
-    print("===== OBJ模型解剖学投影工具 (优化版) =====")
+    print("===== OBJ模型透视纹理投影工具 (Dist=200, Focal=800) =====")
     
     try:
         # 1. 资源检查
@@ -306,7 +301,7 @@ def main():
         if not obj_files:
             raise FileNotFoundError("未找到OBJ文件")
 
-        # 2. 文件选择 (保持原逻辑)
+        # 2. 文件选择
         print("可用的3D模型文件:")
         for i, obj_file in enumerate(obj_files, 1):
             print(f"{i}. {obj_file}")
@@ -322,7 +317,7 @@ def main():
             except ValueError:
                 print("请输入数字")
 
-        # 3. JSON匹配 (保持原逻辑)
+        # 3. JSON匹配
         base_name = os.path.splitext(selected_obj)[0]
         json_path = find_matching_json(base_name, RESULT_DIR)
         
@@ -355,7 +350,6 @@ def main():
         labels = load_segmentation_result(json_path)
 
         if len(labels) != len(mesh.vertices):
-            # 简单的截断处理防止崩溃
             print(f"警告: 顶点数({len(mesh.vertices)}) != 标签数({len(labels)})")
             min_len = min(len(mesh.vertices), len(labels))
             labels = labels[:min_len]
@@ -384,15 +378,19 @@ def main():
             except ValueError:
                 print("请输入数字")
         
-        # 8. 执行优化后的投影 (解剖坐标系 + 排序 + 剔除)
-        print("\n执行优化投影计算...")
-        projection_result = project_mesh_anatomical(mesh, plane_params, keypoints, labels, project_only_teeth)
+        # 8. 执行透视投影计算
+        print("\n执行透视投影计算 (Dist=200, Focal=800)...")
+        # 这里替换了原有的 project_mesh_anatomical
+        projection_result = project_mesh_perspective_texture(
+            mesh, plane_params, keypoints, labels, project_only_teeth,
+            focal_length=800, camera_distance=200
+        )
 
-        # 8. 生成图像
-        texture_output = os.path.join(JAWPLANE_DIR, f"{base_name}_texture_projection.png")
-        generate_texture_projection(projection_result, texture_output, dpi=600)
+        # 9. 生成图像
+        texture_output = os.path.join(JAWPLANE_DIR, f"{base_name}_texture_projection_perspective.png")
+        generate_texture_projection_perspective(projection_result, texture_output, dpi=600)
 
-        print("\n===== 完成𬌗平面投影（附带纹理） =====")
+        print("\n===== 完成透视纹理投影 =====")
 
     except Exception as e:
         print(f"\n错误: {str(e)}")

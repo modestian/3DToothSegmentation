@@ -39,7 +39,6 @@ def load_mesh(file_path):
         raise FileNotFoundError(f"文件不存在: {file_path}")
     
     # process=False 保持顶点顺序与JSON一致
-    # maintain_order=True 确保拓扑结构不被破坏
     mesh = trimesh.load(file_path, process=False, maintain_order=True)
     
     # 强制计算顶点法线 (Vertex Normals)，这是光滑渲染的关键
@@ -81,7 +80,7 @@ def determine_jaw_type(filename):
 
 def get_anatomical_frame_aligned(mesh, labels, filename):
     """
-    计算基于解剖标志点的局部坐标系 (Script A 逻辑)
+    计算基于解剖标志点的局部坐标系 (与之前代码逻辑一致)
     """
     vertices = mesh.vertices
     jaw_type = determine_jaw_type(filename)
@@ -127,111 +126,145 @@ def get_anatomical_frame_aligned(mesh, labels, filename):
     y_axis /= np.linalg.norm(y_axis)
     
     origin = p_incisor
+    # 返回旋转矩阵基向量 [X, Y, Z]
     rotation_matrix = np.vstack([x_axis, y_axis, z_axis])
     
     return rotation_matrix, origin
 
-def generate_smooth_normal_map(mesh, labels, rotation_matrix, origin, output_path, dpi=600):
+def generate_perspective_smooth_normal_map(mesh, labels, rotation_matrix, origin, output_path, dpi=600, 
+                                           focal_length=800, camera_distance=200):
     """
-    【核心修改】生成光滑法线图
-    使用顶点法线插值代替面法线，消除三角网格感。
+    【核心修改】
+    1. 使用透视投影 (Perspective Projection)
+    2. 使用顶点法线插值 (Smooth Shading)
+    3. 相机参数：距离200mm，焦距800
     """
     # 1. 筛选有效牙齿面片
     valid_vertex_mask = labels != 0
     face_mask = np.all(valid_vertex_mask[mesh.faces], axis=1)
     
     valid_faces = mesh.faces[face_mask]
-    # 注意：我们这里使用几何面法线来进行"剔除"，保证轮廓正确
-    valid_geo_face_normals = mesh.face_normals[face_mask]
+    valid_geo_face_normals = mesh.face_normals[face_mask] # 用于剔除
     
     if len(valid_faces) == 0:
         raise ValueError("没有找到有效的牙齿面片")
 
-    print(f"正在平滑渲染 {len(valid_faces)} 个面片...")
+    print(f"正在透视渲染 {len(valid_faces)} 个面片 (Focal={focal_length}, Dist={camera_distance})...")
 
-    # 2. 坐标变换 (World -> Local)
-    vertices_centered = mesh.vertices - origin
-    vertices_transformed = vertices_centered @ rotation_matrix.T
-    
-    # 3. 法线变换
-    # (A) 变换几何面法线 (用于背面剔除)
-    geo_face_normals_trans = valid_geo_face_normals @ rotation_matrix.T
-    
-    # (B) 变换顶点法线 (用于光滑上色)
-    # 这是消除网格感的关键：顶点法线蕴含了曲面的平滑信息
-    vertex_normals_trans = mesh.vertex_normals @ rotation_matrix.T
+    # --- 2. 设置相机坐标系 ---
+    # 解构解剖坐标系的基向量
+    x_axis_world = rotation_matrix[0]
+    y_axis_world = rotation_matrix[1]
+    z_axis_world = rotation_matrix[2] # 法线
 
-    # 4. 背面剔除 (Back-face Culling)
-    # 使用几何法线判断，防止错误的剔除
-    visible_mask = geo_face_normals_trans[:, 2] > -0.2
+    # 相机位置：从切牙原点，沿法线向外移动 camera_distance
+    # 这相当于相机悬浮在牙齿正上方 200mm 处
+    camera_pos = origin + z_axis_world * camera_distance
+
+    # --- 3. 坐标变换 (World -> Camera View Space) ---
+    # 计算顶点相对于相机的位置向量
+    vec_cam_to_vertex = mesh.vertices - camera_pos
+
+    # 投影到相机坐标轴
+    # 相机 Forward: 看向 -z_axis_world (向下)
+    # 相机 Right: x_axis_world
+    # 相机 Up: y_axis_world
     
+    x_cam = np.dot(vec_cam_to_vertex, x_axis_world)
+    y_cam = np.dot(vec_cam_to_vertex, y_axis_world)
+    # 深度 Z: 沿着相机视线方向的距离 (注意方向取反，因为看向负Z)
+    z_cam = np.dot(vec_cam_to_vertex, -z_axis_world)
+
+    # --- 4. 透视投影 (Perspective Divide) ---
+    # 避免除以零或相机背后的点
+    valid_depth_mask = z_cam > 1.0 
+    
+    u_coords = np.zeros_like(x_cam)
+    v_coords = np.zeros_like(y_cam)
+    
+    # 核心透视公式: u = f * x / z
+    u_coords[valid_depth_mask] = focal_length * (x_cam[valid_depth_mask] / z_cam[valid_depth_mask])
+    v_coords[valid_depth_mask] = focal_length * (y_cam[valid_depth_mask] / z_cam[valid_depth_mask])
+    
+    vertices_projected_2d = np.column_stack((u_coords, v_coords))
+
+    # --- 5. 法线变换 (World -> Camera Space) ---
+    # 法线只需要旋转，不需要平移。
+    # 变换到相机空间有助于生成标准的 Normal Map 颜色 (相对于视角的法线)
+    # R 矩阵正好把 World 转换到以 X,Y,Z 为基的局部空间
+    vertex_normals_cam = mesh.vertex_normals @ rotation_matrix.T
+    geo_face_normals_cam = valid_geo_face_normals @ rotation_matrix.T
+
+    # --- 6. 背面剔除 (Back-face Culling) ---
+    # 简单剔除：法线Z分量 > -0.2 (面向相机的面)
+    visible_mask = geo_face_normals_cam[:, 2] > -0.2
     render_faces = valid_faces[visible_mask]
+
+    # --- 7. 深度排序 (Painter's Algorithm) ---
+    # 使用 z_cam (距离相机的距离) 进行排序
+    d0 = z_cam[render_faces[:, 0]]
+    d1 = z_cam[render_faces[:, 1]]
+    d2 = z_cam[render_faces[:, 2]]
+    face_depths = (d0 + d1 + d2) / 3.0
     
-    # 5. 深度排序 (Painter's Algorithm)
-    v0 = vertices_transformed[render_faces[:, 0], 2]
-    v1 = vertices_transformed[render_faces[:, 1], 2]
-    v2 = vertices_transformed[render_faces[:, 2], 2]
-    face_depths = (v0 + v1 + v2) / 3.0
-    
-    sort_idx = np.argsort(face_depths)
+    # 从远到近绘制 (大深度 -> 小深度)
+    sort_idx = np.argsort(face_depths)[::-1]
     sorted_faces = render_faces[sort_idx]
+
+    # --- 8. 计算平滑颜色 (Vertex Normal Interpolation) ---
+    # 取三角形三个顶点法线的平均值，消除网格感
+    n_v1 = vertex_normals_cam[sorted_faces[:, 0]]
+    n_v2 = vertex_normals_cam[sorted_faces[:, 1]]
+    n_v3 = vertex_normals_cam[sorted_faces[:, 2]]
     
-    # 6. 【关键步骤】计算平滑颜色
-    # 不再使用面法线，而是取该面三个顶点法线的平均值
-    # 这模拟了 Phong Shading 的颜色计算步骤
-    n_v1 = vertex_normals_trans[sorted_faces[:, 0]]
-    n_v2 = vertex_normals_trans[sorted_faces[:, 1]]
-    n_v3 = vertex_normals_trans[sorted_faces[:, 2]]
-    
-    # 计算平均法线
     smooth_face_normals = (n_v1 + n_v2 + n_v3) / 3.0
-    # 重新归一化 (平均后向量长度会小于1)
+    # 归一化
     norms = np.linalg.norm(smooth_face_normals, axis=1, keepdims=True)
-    # 防止除以0
     norms[norms == 0] = 1.0
     smooth_face_normals /= norms
     
-    # 映射到 RGB [0, 1]
+    # Normal -> RGB [0, 1]
     face_colors = (smooth_face_normals + 1.0) / 2.0
     face_colors = np.clip(face_colors, 0, 1)
-    
-    # 7. 绘图
-    # 使用黑色背景增强对比度
+
+    # --- 9. 绘图 ---
     fig = plt.figure(figsize=(10, 10), dpi=dpi, facecolor='black')
     ax = plt.gca()
     
-    # 获取顶点坐标 (X, Y)
-    polys_verts = vertices_transformed[sorted_faces][:, :, :2]
+    # 获取投影后的2D坐标
+    polys_verts = vertices_projected_2d[sorted_faces]
     
-    # 创建集合
-    # linewidths=0 和 antialiaseds=False (或 True 配合 edgecolors) 用于消除三角形缝隙
-    # 将 edgecolors 设置为 face_colors 可以完美填充三角形之间的微小缝隙
+    # 使用 PolyCollection 绘制
+    # edgecolors=face_colors + linewidths=0.5 + antialiaseds=True 用于完美融合接缝
     collection = PolyCollection(
         polys_verts, 
         facecolors=face_colors, 
-        edgecolors=face_colors,  # 关键：边缘颜色与面颜色一致，填补缝隙
-        linewidths=0.5,          # 微小的线宽，融合边缘
+        edgecolors=face_colors, 
+        linewidths=0.5, 
         antialiaseds=True, 
         rasterized=True
     )
     ax.add_collection(collection)
     
-    # 8. 设置视野 (保持 Margin=5 确保大小一致)
+    # 自动缩放视野
     all_x = polys_verts[:, :, 0].flatten()
     all_y = polys_verts[:, :, 1].flatten()
     
-    margin = 5
+    # 动态边距
+    x_range = all_x.max() - all_x.min()
+    y_range = all_y.max() - all_y.min()
+    margin = max(x_range, y_range) * 0.05
+    
     ax.set_xlim(all_x.min() - margin, all_x.max() + margin)
     ax.set_ylim(all_y.min() - margin, all_y.max() + margin)
     
     ax.set_aspect('equal')
     ax.axis('off')
     
-    # 保存
     plt.tight_layout(pad=0)
     plt.savefig(output_path, facecolor='black', bbox_inches='tight', pad_inches=0, dpi=dpi)
     plt.close()
-    print(f"光滑法线图已保存: {output_path}")
+    print(f"透视光滑法线图已保存: {output_path}")
 
 def find_matching_json(base_name, json_folder):
     import re
@@ -247,7 +280,7 @@ def find_matching_json(base_name, json_folder):
     return None
 
 def main():
-    print("===== 高精度法线图生成工具 (光滑去网格版) =====")
+    print("===== 高精度法线图生成工具 (透视+光滑版) =====")
     
     try:
         if not os.path.exists(ALIGNED_MESHES_DIR):
@@ -294,8 +327,16 @@ def main():
         print("计算解剖坐标系...")
         R, origin = get_anatomical_frame_aligned(mesh, labels, selected_obj)
         
-        output_file = os.path.join(JAWPLANE_DIR, f"{base_name}_normal_map_smooth.png")
-        generate_smooth_normal_map(mesh, labels, R, origin, output_file)
+        # 相机参数设置 (与深度图代码保持一致)
+        CAM_DIST = 200
+        FOCAL_LENGTH = 800
+        
+        output_file = os.path.join(JAWPLANE_DIR, f"{base_name}_normal_map_perspective.png")
+        generate_perspective_smooth_normal_map(
+            mesh, labels, R, origin, output_file, 
+            focal_length=FOCAL_LENGTH, 
+            camera_distance=CAM_DIST
+        )
 
         print("\n===== 完成 =====")
 

@@ -3,7 +3,6 @@ import trimesh
 import os
 import json
 import matplotlib.pyplot as plt
-from matplotlib.patches import Polygon
 from matplotlib.collections import PatchCollection, PolyCollection
 from matplotlib.tri import Triangulation
 from PIL import Image
@@ -39,35 +38,27 @@ tooth_labels = {
 def load_segmentation_result(json_path):
     if not os.path.exists(json_path):
         raise FileNotFoundError(f"分割结果文件不存在: {json_path}")
-    
     with open(json_path, 'r') as f:
         data = json.load(f)
-    
     labels = np.array(data['labels']).reshape(-1)
-    print(f"成功加载分割结果: {json_path}")
     return labels
 
 def determine_jaw_type_from_filename(filename):
     filename_lower = filename.lower()
-    if 'upper' in filename_lower or 'maxilla' in filename_lower or 'top' in filename_lower:
+    if 'upper' in filename_lower or 'maxilla' in filename_lower:
         return 'upper'
-    elif 'lower' in filename_lower or 'mandible' in filename_lower or 'bottom' in filename_lower:
+    elif 'lower' in filename_lower or 'mandible' in filename_lower:
         return 'lower'
-    else:
-        return 'upper'
+    return 'upper'
 
 def load_mesh(file_path):
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"文件不存在: {file_path}")
-    
     mesh = trimesh.load(file_path, process=False, maintain_order=True)
-    print(f"成功加载OBJ模型: {file_path}")
-    
-    if not hasattr(mesh, 'vertex_normals') or mesh.vertex_normals is None or len(mesh.vertex_normals) == 0:
+    if not hasattr(mesh, 'vertex_normals') or mesh.vertex_normals is None:
         mesh.compute_vertex_normals()
     if not hasattr(mesh, 'face_normals') or mesh.face_normals is None:
         mesh.compute_face_normals()
-        
     return mesh
 
 def find_tooth_keypoints(mesh, labels, mesh_path):
@@ -77,13 +68,15 @@ def find_tooth_keypoints(mesh, labels, mesh_path):
 
     l_incisor_idx = np.where(labels == current_labels['central_incisor_left'])[0]
     r_incisor_idx = np.where(labels == current_labels['central_incisor_right'])[0]
-
+    
     if len(l_incisor_idx) == 0 or len(r_incisor_idx) == 0:
-        raise ValueError("无法找到中切牙顶点，请检查分割结果")
+        # 如果找不到特定牙齿，尝试退化逻辑（这里简化处理，实际需更健壮）
+        raise ValueError("无法找到中切牙顶点")
 
     l_incisor_v = vertices[l_incisor_idx]
     r_incisor_v = vertices[r_incisor_idx]
-
+    
+    # 简单的最高点逻辑
     l_top = l_incisor_v[np.argmax(l_incisor_v[:, 1])]
     r_top = r_incisor_v[np.argmax(r_incisor_v[:, 1])]
     mid_point = (l_top + r_top) / 2
@@ -109,10 +102,6 @@ def calculate_plane_equation(p1, p2, p3):
     return a, b, c, d, normal
 
 def find_matching_json(base_name, json_folder):
-    for file in os.listdir(json_folder):
-        if file.endswith('.json'):
-            if base_name.lower() in file.lower():
-                return os.path.join(json_folder, file)
     import re
     base_name_clean = re.sub(r'[^a-zA-Z0-9]', '', base_name).lower()
     for file in os.listdir(json_folder):
@@ -122,9 +111,13 @@ def find_matching_json(base_name, json_folder):
                 return os.path.join(json_folder, file)
     return None
 
-def project_mesh_anatomical(mesh, plane_params, keypoints, labels=None, project_only_teeth=False):
+def project_mesh_with_camera(mesh, plane_params, keypoints, labels=None, project_only_teeth=False, 
+                             focal_length=500, camera_distance=200):
     """
-    核心投影算法：建立解剖坐标系并计算顶点在平面上的投影
+    [修改后] 模拟相机拍摄的透视投影算法
+    
+    :param focal_length: 焦距 (单位近似为像素或毫米比率，越大视野越窄)
+    :param camera_distance: 相机距离平面的距离 (mm)
     """
     _, _, _, _, normal = plane_params
     incisor, l_molar, r_molar = keypoints
@@ -139,107 +132,145 @@ def project_mesh_anatomical(mesh, plane_params, keypoints, labels=None, project_
         faces_mask = np.any(tooth_vertices_mask[faces], axis=1)
         faces = faces[faces_mask]
         face_normals = face_normals[faces_mask]
-        print(f"牙列过滤: 原始面数 {len(mesh.faces)} -> 牙列面数 {len(faces)}")
+        print(f"牙列过滤: {len(mesh.faces)} -> {len(faces)} 面")
     
-    # --- 1. 构建局部坐标系 ---
-    origin = incisor
-    z_axis = normal
+    # --- 1. 定义相机坐标系 (View Matrix) ---
+    # 相机位置：放置在平面中心沿法线方向向外 camera_distance 的位置
+    # "另一侧"：通常法线指向牙齿上方（咬合面方向）。我们将相机放在上方往下看。
+    # 为了稳健，我们确保相机在牙齿"上方" (Z值更大的一侧)
+    
+    # 构建解剖坐标系基向量
+    origin = incisor # 以切牙点为中心
+    z_axis_world = normal # 𬌗平面法线
     
     molar_midpoint = (l_molar + r_molar) / 2
     y_axis_rough = molar_midpoint - incisor
     y_axis_rough = y_axis_rough / np.linalg.norm(y_axis_rough)
     
-    x_axis = np.cross(y_axis_rough, z_axis)
-    x_axis = x_axis / np.linalg.norm(x_axis)
+    x_axis_world = np.cross(y_axis_rough, z_axis_world)
+    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
     
-    y_axis = np.cross(z_axis, x_axis)
-    y_axis = y_axis / np.linalg.norm(y_axis)
+    y_axis_world = np.cross(z_axis_world, x_axis_world)
+    y_axis_world = y_axis_world / np.linalg.norm(y_axis_world)
+
+    # 相机参数
+    camera_pos = origin + z_axis_world * camera_distance
     
-    # --- 2. 坐标变换 ---
-    vec_from_origin = vertices - origin
+    # --- 2. 世界坐标 -> 相机坐标变换 ---
+    # 我们需要将所有点转换到以相机为原点，相机朝向为-Z轴的坐标系中
+    # 向量：从相机指向顶点
+    vec_cam_to_vertex = vertices - camera_pos
     
-    x_coords = np.dot(vec_from_origin, x_axis)
-    y_coords = np.dot(vec_from_origin, y_axis)
-    z_coords = np.dot(vec_from_origin, z_axis) # 这里的Z值即为相对于𬌗平面的高度
+    # 投影到相机的基向量上
+    # 相机看向 -z_axis_world 方向 (即向下看)
+    # 相机右方向为 x_axis_world
+    # 相机上方向为 y_axis_world
     
-    projected_points_2d = np.column_stack((x_coords, y_coords))
+    # x_cam: 右侧距离
+    x_cam = np.dot(vec_cam_to_vertex, x_axis_world)
+    # y_cam: 上方距离
+    y_cam = np.dot(vec_cam_to_vertex, y_axis_world)
+    # z_cam: 深度 (距离相机的距离)。
+    # 注意：我们看向 -Z_world，所以深度 = dot(vec, -Z_world)
+    z_cam = np.dot(vec_cam_to_vertex, -z_axis_world)
     
-    # --- 3. 背面剔除 (Back-face Culling) ---
-    # 假设Z轴指向上方，只保留法线向上的面
-    face_dots = np.dot(face_normals, normal)
+    # --- 3. 透视投影 (Perspective Projection) ---
+    # 简单的针孔相机模型: u = f * x / z, v = f * y / z
+    # 避免除以零或负深度 (在相机背后的点)
+    valid_depth_mask = z_cam > 1.0 
+    
+    # 初始化投影坐标
+    u_coords = np.zeros_like(x_cam)
+    v_coords = np.zeros_like(y_cam)
+    
+    u_coords[valid_depth_mask] = focal_length * (x_cam[valid_depth_mask] / z_cam[valid_depth_mask])
+    v_coords[valid_depth_mask] = focal_length * (y_cam[valid_depth_mask] / z_cam[valid_depth_mask])
+    
+    projected_points_2d = np.column_stack((u_coords, v_coords))
+    
+    # --- 4. 背面剔除 (Back-face Culling) ---
+    # 计算视线向量 (相机位置 - 面中心) 与 面法线的点积
+    # 简化版：由于相机在正上方，近似等同于 face_normal dot camera_view_dir < 0
+    # camera_view_dir 是 -z_axis_world
+    # 所以 dot(face_normal, -z_axis_world) < 0  =>  dot(face_normal, z_axis_world) > 0
+    face_dots = np.dot(face_normals, z_axis_world)
+    
+    # 保留面向相机的面 (法线向上)
     visible_mask = face_dots > -0.2 
-    
     visible_faces = faces[visible_mask]
-    visible_face_dots = face_dots[visible_mask]
     
-    # --- 4. 深度排序 ---
-    v0 = z_coords[visible_faces[:, 0]]
-    v1 = z_coords[visible_faces[:, 1]]
-    v2 = z_coords[visible_faces[:, 2]]
-    face_depths = (v0 + v1 + v2) / 3.0
+    # --- 5. 深度排序 (Painter's Algorithm) ---
+    # 计算每个面的平均深度 (距离相机的距离)
+    d0 = z_cam[visible_faces[:, 0]]
+    d1 = z_cam[visible_faces[:, 1]]
+    d2 = z_cam[visible_faces[:, 2]]
+    face_depths = (d0 + d1 + d2) / 3.0
     
-    sort_indices = np.argsort(face_depths)
+    # 排序：从远到近画 (深度大的先画) -> argsort 默认从小到大，所以我们要逆序
+    sort_indices = np.argsort(face_depths)[::-1]
+    
     sorted_faces = visible_faces[sort_indices]
-    sorted_dots = visible_face_dots[sort_indices]
+    sorted_depths = face_depths[sort_indices]
     
+    # 保存 Z坐标 用于生成深度图 (这里 Z 即为距离相机的距离)
     return {
         'points_2d': projected_points_2d,
         'faces': sorted_faces,
-        'face_dots': sorted_dots,
-        'depths': face_depths[sort_indices],
-        'z_coords': z_coords
+        'depths': sorted_depths,
+        'vertex_depths': z_cam # 所有顶点的深度值
     }
 
-def generate_depth_map_optimized(projection_result, output_path, dpi=600):
+def generate_perspective_depth_map(projection_result, output_path, dpi=600):
     """
-    [最佳实践] 生成高质量深度图
-    使用 Gouraud Shading 插值 Z 值，生成平滑且准确的 Height Map
+    生成基于相机距离的深度图
     """
     points_2d = projection_result['points_2d']
-    z_coords = projection_result['z_coords']
-    faces = projection_result['faces'] # 已经是剔除背面后的面了
+    vertex_depths = projection_result['vertex_depths']
+    faces = projection_result['faces']
 
-    # 提取渲染所需的坐标和数据
-    # 注意：tripcolor需要所有相关顶点的坐标
     x = points_2d[:, 0]
     y = points_2d[:, 1]
-    z = z_coords
+    z = vertex_depths # 距离相机的距离
 
-    # 1. 计算合适的 Z 值范围以增强对比度 (Clamping)
-    # 我们只关心当前可见面上的顶点的 Z 值范围
+    # 1. 计算深度范围
+    # 只要当前可见面的顶点深度
     active_indices = np.unique(faces)
     active_z = z[active_indices]
     
-    # 排除极端的噪点 (取 1% 到 99% 分位数)
-    z_min = np.percentile(active_z, 1)
-    z_max = np.percentile(active_z, 99)
+    # 自动计算范围
+    # 近处 (牙尖): 深度值小 -> 颜色应该亮 (或暗，取决于习惯，通常深度图 近=黑/暗 远=白/亮，或者反过来)
+    # 这里我们设定：近 (High features) = 白/亮，远 (Low/Gums) = 黑/暗
+    # 但原始数据是距离：近=小值，远=大值。
+    # 所以我们需要反转颜色映射，或者反转数值。
     
-    # 如果范围太小（平面），强制给一点范围防止除零
-    if z_max - z_min < 1.0:
-        z_max += 1.0
-        z_min -= 1.0
-
-    print(f"深度图 Z范围: Min={z_min:.2f}, Max={z_max:.2f}")
+    z_min = np.percentile(active_z, 1) # 最近点 (牙尖)
+    z_max = np.percentile(active_z, 99) # 最远点 (牙龈)
+    
+    print(f"相机深度范围: {z_min:.2f}mm (近) - {z_max:.2f}mm (远)")
 
     # 2. 绘图
-    # 黑色背景代表深处/无数据
     fig = plt.figure(figsize=(10, 10), dpi=dpi, facecolor='black')
     ax = plt.gca()
     ax.set_facecolor('black')
 
-    # 创建三角剖分对象
     triang = Triangulation(x, y, triangles=faces)
 
-    # 使用 Gouraud 着色进行插值渲染
-    # cmap='gray': 值越小越黑(深)，值越大越白(高/近)。符合牙齿高度图习惯(牙尖亮，沟窝深)
-    # vmin/vmax: 确保对比度拉伸到整个灰度范围
-    collection = ax.tripcolor(triang, z, shading='gouraud', cmap='gray', 
+    # Gouraud Shading
+    # cmap='gray_r' (Reverse Gray): 小值(近)变白，大值(远)变黑。
+    # 这样牙尖(离相机近)是白的，牙龈深处是黑的，符合高度图的直觉。
+    collection = ax.tripcolor(triang, z, shading='gouraud', cmap='gray_r', 
                              vmin=z_min, vmax=z_max, rasterized=True)
 
-    # 3. 设置完全一致的视野范围 (与纹理图对齐)
+    # 3. 设置视野
+    # 自动裁剪到内容区域
     active_x = x[active_indices]
     active_y = y[active_indices]
-    margin = 5
+    
+    # 增加边距确保不贴边
+    x_range = active_x.max() - active_x.min()
+    y_range = active_y.max() - active_y.min()
+    margin = max(x_range, y_range) * 0.05
+    
     ax.set_xlim(active_x.min() - margin, active_x.max() + margin)
     ax.set_ylim(active_y.min() - margin, active_y.max() + margin)
 
@@ -250,13 +281,12 @@ def generate_depth_map_optimized(projection_result, output_path, dpi=600):
     plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=dpi)
     plt.close()
     
-    print(f"深度图已保存: {output_path}")
+    print(f"透视深度图已保存: {output_path}")
 
 def main():
-    print("===== OBJ模型解剖学深度图生成工具 =====")
+    print("===== OBJ模型透视深度图生成工具 (相机模式) =====")
     
     try:
-        # 1. 资源检查
         if not os.path.exists(ALIGNED_MESHES_DIR):
             raise FileNotFoundError(f"目录不存在: {ALIGNED_MESHES_DIR}")
 
@@ -264,97 +294,79 @@ def main():
         if not obj_files:
             raise FileNotFoundError("未找到OBJ文件")
 
-        # 2. 文件选择
+        # 简单的文件选择逻辑
+        selected_obj = obj_files[0] # 默认选第一个，为了演示
         print("可用的3D模型文件:")
         for i, obj_file in enumerate(obj_files, 1):
             print(f"{i}. {obj_file}")
-
+            
         while True:
             try:
-                choice = int(input("请输入要处理的模型文件编号: ")) - 1
+                txt = input("请输入编号 (默认1): ")
+                if txt.strip() == "":
+                    choice = 0
+                else:
+                    choice = int(txt) - 1
+                
                 if 0 <= choice < len(obj_files):
                     selected_obj = obj_files[choice]
                     break
-                else:
-                    print("无效选择")
-            except ValueError:
-                print("请输入数字")
+            except: pass
 
-        # 3. JSON匹配
         base_name = os.path.splitext(selected_obj)[0]
         json_path = find_matching_json(base_name, RESULT_DIR)
         
+        # 如果找不到JSON，手动选择
         if not json_path:
-            json_files = [f for f in os.listdir(RESULT_DIR) if f.lower().endswith('.json')]
-            if not json_files:
-                raise FileNotFoundError("ResultJson为空")
+            jsons = [f for f in os.listdir(RESULT_DIR) if f.endswith('.json')]
+            if jsons:
+                print("未自动匹配到JSON，请选择:")
+                for i, f in enumerate(jsons, 1): print(f"{i}. {f}")
+                json_path = os.path.join(RESULT_DIR, jsons[int(input("编号: "))-1])
 
-            print("\n未找到自动匹配的JSON，请手动选择:")
-            for i, f in enumerate(json_files, 1):
-                print(f"{i}. {f}")
-
-            while True:
-                try:
-                    c = int(input("请输入JSON编号: ")) - 1
-                    if 0 <= c < len(json_files):
-                        json_path = os.path.join(RESULT_DIR, json_files[c])
-                        break
-                    else:
-                        print("无效选择")
-                except ValueError:
-                    print("输入数字")
-
-        print(f"\n正在处理: {selected_obj}")
-        print(f"对应标签: {os.path.basename(json_path)}")
-
-        # 4. 数据加载
-        mesh_path = os.path.join(ALIGNED_MESHES_DIR, selected_obj)
-        mesh = load_mesh(mesh_path)
+        print(f"处理: {selected_obj}")
+        
+        mesh = load_mesh(os.path.join(ALIGNED_MESHES_DIR, selected_obj))
         labels = load_segmentation_result(json_path)
 
         if len(labels) != len(mesh.vertices):
-            print(f"警告: 顶点数({len(mesh.vertices)}) != 标签数({len(labels)})，执行截断")
-            min_len = min(len(mesh.vertices), len(labels))
-            labels = labels[:min_len]
+            labels = labels[:len(mesh.vertices)]
 
-        # 5. 计算
-        keypoints = find_tooth_keypoints(mesh, labels, mesh_path)
+        # 计算平面
+        keypoints = find_tooth_keypoints(mesh, labels, os.path.join(ALIGNED_MESHES_DIR, selected_obj))
         p1, p2, p3 = keypoints
-        a, b, c, d, normal = calculate_plane_equation(p1, p2, p3)
-        plane_params = (a, b, c, d, normal)
-        print(f"𬌗平面法线: {normal}")
-
-        # 6. 选择范围
-        print("\n投影范围选择:")
-        print("1. 只投影牙列 (推荐，生成的深度图更清晰)")
-        print("2. 投影所有内容 (包含牙龈)")
-        while True:
-            try:
-                projection_choice = int(input("请输入选择: "))
-                if projection_choice in [1, 2]:
-                    project_only_teeth = (projection_choice == 1)
-                    break
-                else:
-                    print("无效选择，请输入1或2")
-            except ValueError:
-                print("请输入数字")
+        plane_params = calculate_plane_equation(p1, p2, p3)
         
-        # 7. 投影计算
-        print("\n正在计算投影与渲染...")
-        projection_result = project_mesh_anatomical(mesh, plane_params, keypoints, labels, project_only_teeth)
+        # 范围选择
+        # project_only_teeth = True (默认)
+        
+        # --- 设置相机参数 ---
+        # camera_distance: 相机距离平面的高度 (mm)。200mm 是一个合理的微距拍摄距离。
+        # focal_length: 焦距因子。值越大，透视畸变越小（越接近正交）；值越小，广角效果越强。
+        # 500-1000 左右通常能产生比较自然的牙齿透视。
+        cam_dist = 200 
+        focal = 800
+        
+        print(f"\n配置相机: 距离={cam_dist}mm, 焦距因子={focal}")
+        
+        # 计算投影
+        proj_result = project_mesh_with_camera(
+            mesh, plane_params, keypoints, labels, 
+            project_only_teeth=True, 
+            focal_length=focal, 
+            camera_distance=cam_dist
+        )
 
-        # 8. 导出图像
-        depth_output = os.path.join(JAWPLANE_DIR, f"{base_name}_depth.png")
-        generate_depth_map_optimized(projection_result, depth_output, dpi=600)
+        # 生成图片
+        output_file = os.path.join(JAWPLANE_DIR, f"{base_name}_camera_depth.png")
+        generate_perspective_depth_map(proj_result, output_file, dpi=600)
 
-        print("\n===== 全部完成 =====")
-        print(f"输出目录: {JAWPLANE_DIR}")
+        print("\n===== 完成 =====")
 
     except Exception as e:
-        print(f"\n错误: {str(e)}")
+        print(f"错误: {e}")
         import traceback
         traceback.print_exc()
-        input("按回车退出...")
 
 if __name__ == '__main__':
     main()
