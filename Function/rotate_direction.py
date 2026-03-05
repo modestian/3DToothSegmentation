@@ -21,7 +21,7 @@ import argparse
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(PROJECT_ROOT)
 
-INPUT_DIR = os.path.join(PROJECT_ROOT, 'DenoisedOBJ')
+INPUT_DIR = os.path.join(PROJECT_ROOT, 'ConvertedOBJ')
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, 'AlignedMeshes')
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 

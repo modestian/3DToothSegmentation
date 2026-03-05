@@ -1,7 +1,13 @@
 sample_id,label
 sample_001,1
-sample_002,0
+sample_002,1
 sample_003,1
-sample_004,0
-sample_005,0
+sample_004,1
+sample_005,1
 sample_006,1
+sample_007,1
+sample_101,0
+sample_102,0
+sample_103,0
+sample_104,0
+sample_105,0
