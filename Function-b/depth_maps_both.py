@@ -167,18 +167,20 @@ def calculate_plane_equation(p1, p2, p3):
 # 投影核心逻辑 (修复：确保与Code 2的坐标系和算法完全一致)
 # -------------------------------------------------------------------------
 
-def project_mesh_for_depth(mesh, plane_params, keypoints, labels=None, project_only_teeth=False,
-                           focal_length=800, camera_distance=200):
+def project_mesh_for_depth_orthographic(mesh, plane_params, keypoints, labels=None, project_only_teeth=False,
+                                        scale=20.0):
     """
-    基于透视投影的深度计算
+    基于正交投影的深度计算
+    参数：scale = 20.0 像素/mm (1mm对应20像素)
+    投影方向：沿𬌗平面法线方向，相机在平面另一侧
     """
     _, _, _, _, normal = plane_params
     incisor, l_molar, r_molar = keypoints
-    
+
     vertices = mesh.vertices
     faces = mesh.faces.copy()
     face_normals = mesh.face_normals.copy()
-    
+
     # 过滤非牙齿区域
     if project_only_teeth and labels is not None:
         tooth_vertices_mask = labels != 0
@@ -186,69 +188,68 @@ def project_mesh_for_depth(mesh, plane_params, keypoints, labels=None, project_o
         faces = faces[faces_mask]
         face_normals = face_normals[faces_mask]
         print(f"牙列过滤: {len(mesh.faces)} -> {len(faces)} 面")
+
+    # --- 1. 构建解剖学局部坐标系 ---
+    # 原点设为切牙中点
+    origin = incisor
     
-    # --- 1. 构建解剖学局部坐标系 (与 Code 2 一致) ---
-    origin = incisor 
-    z_axis_world = normal # 𬌗平面法线
+    # Z轴：𬌗平面法线 (指向相机方向，即上方)
+    z_axis_world = normal / np.linalg.norm(normal)
     
+    # Y轴：从切牙指向磨牙中点 (前后方向)
     molar_midpoint = (l_molar + r_molar) / 2
     y_axis_rough = molar_midpoint - incisor
     y_axis_rough = y_axis_rough / np.linalg.norm(y_axis_rough)
     
-    x_axis_world = np.cross(y_axis_rough, z_axis_world)
-    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
-    
-    y_axis_world = np.cross(z_axis_world, x_axis_world)
+    # 正交化Y轴：确保Y垂直于Z
+    y_axis_world = y_axis_rough - np.dot(y_axis_rough, z_axis_world) * z_axis_world
     y_axis_world = y_axis_world / np.linalg.norm(y_axis_world)
+    
+    # X轴：由右手定则确定 (Y x Z = X)，即左右方向
+    x_axis_world = np.cross(y_axis_world, z_axis_world)
+    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
 
-    # --- 2. 设置相机 ---
-    # 相机放置在平面上方 (沿法线方向)
-    camera_pos = origin + z_axis_world * camera_distance
+    # --- 2. 正交投影 (Orthographic Projection) ---
+    # 将顶点坐标变换到以origin为原点的局部坐标系，然后投影
+    vertices_centered = vertices - origin
     
-    # --- 3. 坐标变换 (World -> Camera View Space) ---
-    vec_cam_to_vertex = vertices - camera_pos
-    
-    x_cam = np.dot(vec_cam_to_vertex, x_axis_world)
-    y_cam = np.dot(vec_cam_to_vertex, y_axis_world)
-    z_cam = np.dot(vec_cam_to_vertex, -z_axis_world) # 深度 (距离相机的距离)
-    
-    # --- 4. 透视投影 ---
-    valid_depth_mask = z_cam > 1.0 
-    
-    u_coords = np.zeros_like(x_cam)
-    v_coords = np.zeros_like(y_cam)
-    
-    u_coords[valid_depth_mask] = focal_length * (x_cam[valid_depth_mask] / z_cam[valid_depth_mask])
-    v_coords[valid_depth_mask] = focal_length * (y_cam[valid_depth_mask] / z_cam[valid_depth_mask])
-    
+    # 投影到XY平面 (正交投影)
+    u_coords = np.dot(vertices_centered, x_axis_world) * scale
+    v_coords = np.dot(vertices_centered, y_axis_world) * scale
+
+    # 计算深度 (沿Z轴的距离，用于深度图显示)
+    # 使用中心化后的顶点
+    # z_axis_world 指向相机(上方)，牙尖靠近相机有较大的Z值，深处Z值较小
+    z_depth = np.dot(vertices_centered, z_axis_world)
+
     projected_points_2d = np.column_stack((u_coords, v_coords))
-    
-    # --- 5. 背面剔除 ---
+
+    # --- 3. 背面剔除 ---
     face_dots = np.dot(face_normals, z_axis_world)
-    visible_mask = face_dots > -0.2 
+    visible_mask = face_dots > 0.0  # 只保留朝向相机的面
     visible_faces = faces[visible_mask]
-    
-    # --- 6. 深度排序 ---
-    d0 = z_cam[visible_faces[:, 0]]
-    d1 = z_cam[visible_faces[:, 1]]
-    d2 = z_cam[visible_faces[:, 2]]
+
+    # --- 4. 深度排序 ---
+    d0 = z_depth[visible_faces[:, 0]]
+    d1 = z_depth[visible_faces[:, 1]]
+    d2 = z_depth[visible_faces[:, 2]]
     face_depths = (d0 + d1 + d2) / 3.0
-    
-    sort_indices = np.argsort(face_depths)[::-1] # 从远到近
-    
+
+    sort_indices = np.argsort(face_depths)[::-1]  # 从远到近
+
     sorted_faces = visible_faces[sort_indices]
-    
+
     return {
         'points_2d': projected_points_2d,
         'faces': sorted_faces,
-        'vertex_depths': z_cam # 返回顶点深度用于 Gouraud Shading
+        'vertex_depths': z_depth  # 返回顶点深度用于 Gouraud Shading
     }
 
-def generate_aligned_depth_map(projection_result, output_path, fixed_limits, dpi=600):
+def generate_aligned_depth_map(projection_result, output_path, fixed_limits, image_size=1920):
     """
-    生成深度图 (修复版)
+    生成深度图 (正交投影版)
     1. 使用 Gouraud Shading 保证平滑
-    2. 使用与 Code 2 完全一致的绘图区域设置，保证可重叠
+    2. 输出尺寸：1920x1920 像素
     """
     points_2d = projection_result['points_2d']
     vertex_depths = projection_result['vertex_depths']
@@ -261,32 +262,32 @@ def generate_aligned_depth_map(projection_result, output_path, fixed_limits, dpi
     # 计算深度显示的动态范围 (基于可见面)
     active_indices = np.unique(faces)
     active_z = z[active_indices]
-    
-    # 动态计算 z_min 和 z_max，防止噪点影响
-    # 较小的值 = 离相机近 (牙尖)，较大的值 = 离相机远 (深处)
-    z_min = np.percentile(active_z, 1) 
-    z_max = np.percentile(active_z, 99)
-    
-    print(f"  -> 深度范围: {z_min:.2f}mm (近/白) - {z_max:.2f}mm (远/黑)")
 
-    # 1. 创建固定尺寸的画布 (10x10 inch)
-    fig = plt.figure(figsize=(10, 10), dpi=dpi, facecolor='black')
-    
-    # 2. 手动添加填满整个画布的 Axes (与 Code 2 一致)
+    # 动态计算 z_min 和 z_max，防止噪点影响
+    # z_depth: 较大的值 = 离相机近 (牙尖/白)，较小的值 = 离相机远 (深处/黑)
+    z_min = np.percentile(active_z, 1)
+    z_max = np.percentile(active_z, 99)
+
+    print(f"  -> 深度范围: {z_min:.2f} (远/深处/黑) - {z_max:.2f} (近/牙尖/白)")
+
+    # 创建固定尺寸的画布 (1920x1920 像素)
+    dpi = 100
+    fig = plt.figure(figsize=(image_size / dpi, image_size / dpi), dpi=dpi, facecolor='black')
+
+    # 手动添加填满整个画布的 Axes
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_facecolor('black')
 
-    # 3. 创建三角网格
+    # 创建三角网格
     triang = Triangulation(x, y, triangles=faces)
 
-    # 4. 绘制深度图 (Gouraud Shading)
-    # cmap='gray_r': 反转灰度。
-    # 默认 gray: 小值(近)黑，大值(远)白
-    # gray_r: 小值(近)白，大值(远)黑 -> 符合高度图直觉
-    collection = ax.tripcolor(triang, z, shading='gouraud', cmap='gray_r', 
+    # 绘制深度图 (Gouraud Shading)
+    # cmap='gray': 标准灰度，小值=黑，大值=白
+    # z_depth: 牙尖(近)Z值大=白，深处(远)Z值小=黑
+    collection = ax.tripcolor(triang, z, shading='gouraud', cmap='gray',
                              vmin=z_min, vmax=z_max, rasterized=True)
 
-    # 5. 应用统一的坐标边界
+    # 应用统一的坐标边界
     min_x, max_x, min_y, max_y = fixed_limits
     ax.set_xlim(min_x, max_x)
     ax.set_ylim(min_y, max_y)
@@ -294,16 +295,17 @@ def generate_aligned_depth_map(projection_result, output_path, fixed_limits, dpi
     ax.set_aspect('equal')
     ax.set_axis_off()
 
-    # 6. 保存 (不要使用 bbox_inches='tight'，以保持与 Texture Map 尺寸一致)
+    # 保存
     plt.savefig(output_path, dpi=dpi)
     plt.close()
-    
-    print(f"  -> 深度图已保存: {output_path}")
+
+    print(f"  -> 深度图已保存: {output_path} ({image_size}x{image_size}px)")
 
 def main():
-    print("===== 深度图生成工具 (修复版) =====")
+    print("===== 深度图生成工具 (正交投影版) =====")
     print("功能：生成与纹理投影图坐标系完全一致的深度图")
     print("      (白色=近/牙尖, 黑色=远/牙龈, 背景=黑)")
+    print("参数：输出1920x1920像素，比例尺 1mm = 20像素")
     print()
     
     try:
@@ -366,21 +368,21 @@ def main():
                     break
             except ValueError: pass
         
-        # 设置统一的投影参数 (必须与 Texture Projection 代码保持一致)
-        focal_length = 800
-        camera_distance = 200
-        
-        # 9. 执行投影计算
-        print("\n正在计算牙列模型投影数据...")
-        tooth_res = project_mesh_for_depth(
+        # 设置正交投影参数
+        scale = 20.0  # 1mm = 20像素
+        image_size = 1920  # 输出图像尺寸
+
+        # 9. 执行正交投影计算
+        print("\n正在计算牙列模型投影数据 (正交)...")
+        tooth_res = project_mesh_for_depth_orthographic(
             tooth_mesh, plane_params, keypoints, labels, project_only_teeth,
-            focal_length=focal_length, camera_distance=camera_distance
+            scale=scale
         )
-        
-        print("\n正在计算无牙颌模型投影数据...")
-        eden_res = project_mesh_for_depth(
+
+        print("\n正在计算无牙颌模型投影数据 (正交)...")
+        eden_res = project_mesh_for_depth_orthographic(
             eden_mesh, plane_params, keypoints, None, False,
-            focal_length=focal_length, camera_distance=camera_distance
+            scale=scale
         )
         
         # 10. 计算统一坐标边界 (Global Bounding Box) - 核心对齐逻辑
@@ -423,16 +425,18 @@ def main():
         # 11. 生成深度图
         print("\n正在绘制图像...")
         base_name = os.path.splitext(os.path.basename(tooth_file))[0].replace('_aligned', '')
-        
+
         tooth_output = os.path.join(JAWPLANE_DIR, f"{base_name}_tooth_depth.png")
-        generate_aligned_depth_map(tooth_res, tooth_output, fixed_limits, dpi=600)
-        
+        generate_aligned_depth_map(tooth_res, tooth_output, fixed_limits, image_size=image_size)
+
         eden_output = os.path.join(JAWPLANE_DIR, f"{base_name}_eden_depth.png")
-        generate_aligned_depth_map(eden_res, eden_output, fixed_limits, dpi=600)
-        
+        generate_aligned_depth_map(eden_res, eden_output, fixed_limits, image_size=image_size)
+
         print("\n===== 深度图生成完成 =====")
         print(f"1. {tooth_output}")
         print(f"2. {eden_output}")
+        print(f"图像尺寸: {image_size}x{image_size} 像素")
+        print(f"比例尺: 1mm = {scale} 像素")
         print("提示：这两张图与纹理投影图 (Projection) 具有完全相同的尺寸和视野，可以直接叠加。")
         
     except Exception as e:

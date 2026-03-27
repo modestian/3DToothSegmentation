@@ -167,19 +167,20 @@ def calculate_plane_equation(p1, p2, p3):
 # 以下函数已替换为 Code 2 的逻辑 (透视投影 + 相同的渲染风格)
 # -------------------------------------------------------------------------
 
-def project_mesh_perspective_texture(mesh, plane_params, keypoints, labels=None, project_only_teeth=False, 
-                                     focal_length=800, camera_distance=200):
+def project_mesh_orthographic_texture(mesh, plane_params, keypoints, labels=None, project_only_teeth=False,
+                                      scale=20.0):
     """
-    [From Code 2] 基于透视投影的纹理投影算法
-    相机参数：距离 200mm, 焦距 800
+    基于正交投影的纹理投影算法
+    参数：scale = 20.0 像素/mm (1mm对应20像素)
+    投影方向：沿𬌗平面法线方向，相机在平面另一侧
     """
     _, _, _, _, normal = plane_params
     incisor, l_molar, r_molar = keypoints
-    
+
     vertices = mesh.vertices
-    faces = mesh.faces.copy() # 复制避免修改原数据
+    faces = mesh.faces.copy()
     face_normals = mesh.face_normals.copy()
-    
+
     # 根据选择过滤只包含牙列的面
     if project_only_teeth and labels is not None:
         tooth_vertices_mask = labels != 0
@@ -187,110 +188,107 @@ def project_mesh_perspective_texture(mesh, plane_params, keypoints, labels=None,
         faces = faces[faces_mask]
         face_normals = face_normals[faces_mask]
         print(f"牙列过滤: 原始面数 {len(mesh.faces)} -> 牙列面数 {len(faces)}")
-    
+
     # --- 1. 构建解剖学局部坐标系 ---
-    origin = incisor # 原点
-    z_axis_world = normal # 𬌗平面法线 (也是相机观察方向的反方向)
+    # 原点设为切牙中点
+    origin = incisor
     
+    # Z轴：𬌗平面法线 (指向相机方向，即上方)
+    z_axis_world = normal / np.linalg.norm(normal)
+    
+    # Y轴：从切牙指向磨牙中点 (前后方向)
     molar_midpoint = (l_molar + r_molar) / 2
     y_axis_rough = molar_midpoint - incisor
     y_axis_rough = y_axis_rough / np.linalg.norm(y_axis_rough)
     
-    # 构建正交坐标系 (Right-Handed)
-    x_axis_world = np.cross(y_axis_rough, z_axis_world)
-    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
-    
-    y_axis_world = np.cross(z_axis_world, x_axis_world)
+    # 正交化Y轴：确保Y垂直于Z
+    y_axis_world = y_axis_rough - np.dot(y_axis_rough, z_axis_world) * z_axis_world
     y_axis_world = y_axis_world / np.linalg.norm(y_axis_world)
     
-    # --- 2. 设置相机 ---
-    # 相机放置在平面上方 200mm 处
-    camera_pos = origin + z_axis_world * camera_distance
+    # X轴：由右手定则确定 (Y x Z = X)，即左右方向
+    x_axis_world = np.cross(y_axis_world, z_axis_world)
+    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
+
+    # --- 2. 正交投影 (Orthographic Projection) ---
+    # 将顶点坐标变换到以origin为原点的局部坐标系，然后投影
+    vertices_centered = vertices - origin
     
-    # --- 3. 坐标变换 (World -> Camera View Space) ---
-    vec_cam_to_vertex = vertices - camera_pos
-    
-    x_cam = np.dot(vec_cam_to_vertex, x_axis_world)
-    y_cam = np.dot(vec_cam_to_vertex, y_axis_world)
-    z_cam = np.dot(vec_cam_to_vertex, -z_axis_world) # 深度
-    
-    # --- 4. 透视投影 (Perspective Divide) ---
-    valid_depth_mask = z_cam > 1.0
-    
-    u_coords = np.zeros_like(x_cam)
-    v_coords = np.zeros_like(y_cam)
-    
-    # 透视公式: u = f * x / z
-    u_coords[valid_depth_mask] = focal_length * (x_cam[valid_depth_mask] / z_cam[valid_depth_mask])
-    v_coords[valid_depth_mask] = focal_length * (y_cam[valid_depth_mask] / z_cam[valid_depth_mask])
-    
+    # 投影到XY平面 (正交投影)
+    u_coords = np.dot(vertices_centered, x_axis_world) * scale
+    v_coords = np.dot(vertices_centered, y_axis_world) * scale
+
+    # 计算深度用于排序 (沿Z轴的距离)
+    z_depth = np.dot(vertices, z_axis_world)
+
     projected_points_2d = np.column_stack((u_coords, v_coords))
-    
-    # --- 5. 光照与剔除计算 ---
+
+    # --- 3. 光照与剔除计算 ---
     face_dots = np.dot(face_normals, z_axis_world)
-    
-    # 背面剔除
-    visible_mask = face_dots > -0.2
-    
+
+    # 背面剔除 (只保留朝向相机的面)
+    visible_mask = face_dots > 0.0
+
     visible_faces = faces[visible_mask]
     visible_face_dots = face_dots[visible_mask]
-    
-    # --- 6. 深度排序 (Painter's Algorithm) ---
-    d0 = z_cam[visible_faces[:, 0]]
-    d1 = z_cam[visible_faces[:, 1]]
-    d2 = z_cam[visible_faces[:, 2]]
+
+    # --- 4. 深度排序 (Painter's Algorithm) ---
+    # 使用Z轴深度进行排序
+    d0 = z_depth[visible_faces[:, 0]]
+    d1 = z_depth[visible_faces[:, 1]]
+    d2 = z_depth[visible_faces[:, 2]]
     face_depths = (d0 + d1 + d2) / 3.0
-    
-    sort_indices = np.argsort(face_depths)[::-1]
-    
+
+    sort_indices = np.argsort(face_depths)[::-1]  # 远 -> 近
+
     sorted_faces = visible_faces[sort_indices]
     sorted_dots = visible_face_dots[sort_indices]
-    
+
     return {
         'points_2d': projected_points_2d,
         'faces': sorted_faces,
-        'face_dots': sorted_dots 
+        'face_dots': sorted_dots
     }
 
-def generate_texture_projection_perspective(projection_result, output_path, fixed_limits=None, dpi=600):
+def generate_texture_projection_orthographic(projection_result, output_path, fixed_limits=None, image_size=1920):
     """
-    [修改版] 绘制排序后的面片
-    关键修改：移除 tight_layout 和 bbox_inches='tight'，确保输出图像尺寸严格一致
+    绘制正交投影的纹理图像
+    输出尺寸：1920x1920 像素
     """
     points_2d = projection_result['points_2d']
     faces = projection_result['faces']
     face_dots = projection_result['face_dots']
-    
-    # 强制使用正方形画布 (10x10 inch)
-    figsize = (10, 10)
-    # 创建 Figure
+
+    # 创建固定尺寸的画布 (1920x1920 像素)
+    # 使用较低的dpi和较大的figsize来避免内存问题
+    dpi = 100
+    figsize = (image_size / dpi, image_size / dpi)  # 19.2 x 19.2 inches
+
     fig = plt.figure(figsize=figsize, dpi=dpi, facecolor='white')
-    
-    # [关键修改] 手动创建填满整个画布的 Axes
-    # 参数 [left, bottom, width, height] 全部为 0~1 的比例
+
+    # 手动创建填满整个画布的 Axes
     ax = fig.add_axes([0, 0, 1, 1])
-    
+
     # 颜色映射
     colors = face_dots
     colors = np.clip(colors, 0, 1)
-    
+
     # 准备顶点数据
     polys_verts = points_2d[faces]
-    
+
     # 使用 PolyCollection
     collection = PolyCollection(
-        polys_verts, 
-        cmap='gray', 
+        polys_verts,
+        cmap='gray',
         array=colors,
         edgecolors='face',
         linewidths=0.2,
         antialiaseds=True,
         rasterized=True
     )
-    
+
     collection.set_clim(0.2, 1.0)
     ax.add_collection(collection)
-    
+
     # 设置坐标轴范围
     if fixed_limits:
         min_x, max_x, min_y, max_y = fixed_limits
@@ -303,22 +301,22 @@ def generate_texture_projection_perspective(projection_result, output_path, fixe
         margin = max(all_x.max() - all_x.min(), all_y.max() - all_y.min()) * 0.05
         ax.set_xlim(all_x.min() - margin, all_x.max() + margin)
         ax.set_ylim(all_y.min() - margin, all_y.max() + margin)
-    
+
     # 保持纵横比一致
     ax.set_aspect('equal')
     # 关闭坐标轴显示
     ax.set_axis_off()
-    
-    # [关键修改] 保存时不使用 bbox_inches='tight'
+
+    # 保存为1920x1920像素
     plt.savefig(output_path, dpi=dpi)
     plt.close()
-    
-    print(f"透视纹理投影图像已保存至: {output_path}")
+
+    print(f"正交纹理投影图像已保存至: {output_path} ({image_size}x{image_size}px)")
 
 def main():
-    print("===== 模型投影工具 (透视版) =====")
-    print("功能：根据牙列模型和标签找到三维平面，并对牙列模型和无牙颌模型进行投影")
-    print("注意：输出风格已调整为与单模型投影工具一致 (透视投影, Dist=200, Focal=800)")
+    print("===== 模型投影工具 (正交投影版) =====")
+    print("功能：根据牙列模型和标签找到三维平面，并对牙列模型和无牙颌模型进行正交投影")
+    print("参数：输出1920x1920像素，比例尺 1mm = 20像素")
     print()
     
     try:
@@ -381,23 +379,23 @@ def main():
                     break
             except ValueError: pass
         
-        # 设置统一的投影参数 (与 Code 2 一致)
-        focal_length = 800
-        camera_distance = 200
-        
-        # 9. 执行透视投影计算
-        print("\n正在执行牙列模型投影 (透视)...")
-        tooth_projection_result = project_mesh_perspective_texture(
+        # 设置正交投影参数
+        scale = 20.0  # 1mm = 20像素
+        image_size = 1920  # 输出图像尺寸
+
+        # 9. 执行正交投影计算
+        print("\n正在执行牙列模型投影 (正交)...")
+        tooth_projection_result = project_mesh_orthographic_texture(
             tooth_mesh, plane_params, keypoints, labels, project_only_teeth,
-            focal_length=focal_length, camera_distance=camera_distance
+            scale=scale
         )
-        
-        print("\n正在执行无牙颌模型投影 (透视)...")
+
+        print("\n正在执行无牙颌模型投影 (正交)...")
         # 注意：这里传入的是 tooth_mesh 计算出的 keypoints 和 plane_params
-        # 这确保了无牙颌模型使用与牙列模型完全相同的相机位置和角度
-        eden_projection_result = project_mesh_perspective_texture(
+        # 这确保了无牙颌模型使用与牙列模型完全相同的投影方向和角度
+        eden_projection_result = project_mesh_orthographic_texture(
             eden_mesh, plane_params, keypoints, None, False,
-            focal_length=focal_length, camera_distance=camera_distance
+            scale=scale
         )
         
         # 10. 计算两张图的统一边界 (Global Bounding Box)
@@ -443,18 +441,20 @@ def main():
         # 11. 生成图像
         print("\n正在生成投影图像...")
         base_name = os.path.splitext(os.path.basename(tooth_file))[0].replace('_aligned', '')
-        
+
         # 牙列投影图像
         tooth_output = os.path.join(JAWPLANE_DIR, f"{base_name}_tooth_projection.png")
-        generate_texture_projection_perspective(tooth_projection_result, tooth_output, fixed_limits=fixed_limits, dpi=600)
-        
+        generate_texture_projection_orthographic(tooth_projection_result, tooth_output, fixed_limits=fixed_limits, image_size=image_size)
+
         # 无牙颌投影图像
         eden_output = os.path.join(JAWPLANE_DIR, f"{base_name}_eden_projection.png")
-        generate_texture_projection_perspective(eden_projection_result, eden_output, fixed_limits=fixed_limits, dpi=600)
-        
+        generate_texture_projection_orthographic(eden_projection_result, eden_output, fixed_limits=fixed_limits, image_size=image_size)
+
         print("\n===== 投影完成 =====")
         print(f"牙列模型投影图像: {tooth_output}")
         print(f"无牙颌模型投影图像: {eden_output}")
+        print(f"图像尺寸: {image_size}x{image_size} 像素")
+        print(f"比例尺: 1mm = {scale} 像素")
         print("提示：由于使用了统一的坐标边界，这两张图片可以在 PPT/PS 中直接居中重叠，位置将完美对齐。")
         
     except Exception as e:

@@ -166,19 +166,21 @@ def calculate_plane_equation(p1, p2, p3):
 # 法线投影核心逻辑 (透视 + 坐标旋转 + 顶点插值)
 # -------------------------------------------------------------------------
 
-def project_mesh_for_smooth_normals(mesh, plane_params, keypoints, labels=None, project_only_teeth=False,
-                                    focal_length=800, camera_distance=200):
+def project_mesh_for_smooth_normals_orthographic(mesh, plane_params, keypoints, labels=None, project_only_teeth=False,
+                                                 scale=20.0):
     """
-    计算用于渲染光滑法线图的数据
+    计算用于渲染光滑法线图的数据 (正交投影版)
+    参数：scale = 20.0 像素/mm (1mm对应20像素)
+    投影方向：沿𬌗平面法线方向，相机在平面另一侧
     """
     _, _, _, _, normal = plane_params
     incisor, l_molar, r_molar = keypoints
-    
+
     vertices = mesh.vertices
     faces = mesh.faces.copy()
     face_normals = mesh.face_normals.copy()
-    vertex_normals = mesh.vertex_normals.copy() # 获取顶点法线
-    
+    vertex_normals = mesh.vertex_normals.copy()  # 获取顶点法线
+
     # 1. 过滤非牙齿区域
     if project_only_teeth and labels is not None:
         tooth_vertices_mask = labels != 0
@@ -186,43 +188,44 @@ def project_mesh_for_smooth_normals(mesh, plane_params, keypoints, labels=None, 
         faces = faces[faces_mask]
         face_normals = face_normals[faces_mask]
         print(f"  牙列过滤: {len(mesh.faces)} -> {len(faces)} 面")
+
+    # --- 2. 构建相机坐标系基向量 ---
+    # 原点设为切牙中点
+    origin = incisor
     
-    # --- 2. 构建相机坐标系基向量 (与深度图代码一致) ---
-    origin = incisor 
-    z_axis_world = normal # 𬌗平面法线 (Up Vector in Mesh, Z axis for View)
+    # Z轴：𬌗平面法线 (指向相机方向，即上方)
+    z_axis_world = normal / np.linalg.norm(normal)
     
+    # Y轴：从切牙指向磨牙中点 (前后方向)
     molar_midpoint = (l_molar + r_molar) / 2
     y_axis_rough = molar_midpoint - incisor
     y_axis_rough = y_axis_rough / np.linalg.norm(y_axis_rough)
     
-    x_axis_world = np.cross(y_axis_rough, z_axis_world)
-    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
-    
-    y_axis_world = np.cross(z_axis_world, x_axis_world)
+    # 正交化Y轴：确保Y垂直于Z
+    y_axis_world = y_axis_rough - np.dot(y_axis_rough, z_axis_world) * z_axis_world
     y_axis_world = y_axis_world / np.linalg.norm(y_axis_world)
+    
+    # X轴：由右手定则确定 (Y x Z = X)，即左右方向
+    x_axis_world = np.cross(y_axis_world, z_axis_world)
+    x_axis_world = x_axis_world / np.linalg.norm(x_axis_world)
 
-    # --- 3. 几何投影 (World -> Camera 2D) ---
-    camera_pos = origin + z_axis_world * camera_distance
-    vec_cam_to_vertex = vertices - camera_pos
+    # --- 3. 正交投影 (Orthographic Projection) ---
+    # 将顶点坐标变换到以origin为原点的局部坐标系，然后投影
+    vertices_centered = vertices - origin
     
-    x_cam = np.dot(vec_cam_to_vertex, x_axis_world)
-    y_cam = np.dot(vec_cam_to_vertex, y_axis_world)
-    z_cam = np.dot(vec_cam_to_vertex, -z_axis_world) # 深度
-    
-    # 透视除法
-    valid_depth_mask = z_cam > 1.0 
-    u_coords = np.zeros_like(x_cam)
-    v_coords = np.zeros_like(y_cam)
-    
-    u_coords[valid_depth_mask] = focal_length * (x_cam[valid_depth_mask] / z_cam[valid_depth_mask])
-    v_coords[valid_depth_mask] = focal_length * (y_cam[valid_depth_mask] / z_cam[valid_depth_mask])
-    
+    # 投影到XY平面 (正交投影)
+    u_coords = np.dot(vertices_centered, x_axis_world) * scale
+    v_coords = np.dot(vertices_centered, y_axis_world) * scale
+
+    # 计算深度用于排序
+    z_depth = np.dot(vertices, z_axis_world)
+
     projected_points_2d = np.column_stack((u_coords, v_coords))
-    
+
     # --- 4. 法线旋转 (World Normal -> Camera Space Normal) ---
     # 我们需要将法线旋转到相机视角下，以便颜色正确映射。
     # 如果法线指向 z_axis_world (正对相机)，转换后应该是 (0, 0, 1) -> 蓝色
-    
+
     # 计算相对于相机基向量的投影分量
     # Screen X 对应 x_axis_world
     nx_screen = np.dot(vertex_normals, x_axis_world)
@@ -230,80 +233,82 @@ def project_mesh_for_smooth_normals(mesh, plane_params, keypoints, labels=None, 
     ny_screen = np.dot(vertex_normals, y_axis_world)
     # Screen Z (Out) 对应 z_axis_world (因为 z_axis_world 指向相机)
     nz_screen = np.dot(vertex_normals, z_axis_world)
-    
+
     # 组合成新的法线向量 (N x 3)
     rotated_vertex_normals = np.column_stack((nx_screen, ny_screen, nz_screen))
-    
+
     # --- 5. 背面剔除 ---
     # 使用面法线判断可见性
     face_dots = np.dot(face_normals, z_axis_world)
-    visible_mask = face_dots > -0.2 
+    visible_mask = face_dots > 0.0  # 只保留朝向相机的面
     visible_faces = faces[visible_mask]
-    
+
     # --- 6. 深度排序 ---
-    d0 = z_cam[visible_faces[:, 0]]
-    d1 = z_cam[visible_faces[:, 1]]
-    d2 = z_cam[visible_faces[:, 2]]
+    d0 = z_depth[visible_faces[:, 0]]
+    d1 = z_depth[visible_faces[:, 1]]
+    d2 = z_depth[visible_faces[:, 2]]
     face_depths = (d0 + d1 + d2) / 3.0
-    
-    sort_indices = np.argsort(face_depths)[::-1] # 远 -> 近
+
+    sort_indices = np.argsort(face_depths)[::-1]  # 远 -> 近
     sorted_faces = visible_faces[sort_indices]
-    
+
     # --- 7. 计算每个面的颜色 (插值平滑) ---
     # 获取排序后的三角形顶点的旋转后法线
     n_v1 = rotated_vertex_normals[sorted_faces[:, 0]]
     n_v2 = rotated_vertex_normals[sorted_faces[:, 1]]
     n_v3 = rotated_vertex_normals[sorted_faces[:, 2]]
-    
+
     # 对每个三角形的三个顶点法线取平均值
     smooth_face_normals = (n_v1 + n_v2 + n_v3) / 3.0
-    
+
     # 归一化 (防止插值后长度变短)
     norms = np.linalg.norm(smooth_face_normals, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0 # 防止除零
+    norms[norms == 0] = 1.0  # 防止除零
     smooth_face_normals = smooth_face_normals / norms
-    
+
     # 映射到 RGB [0, 1]:  (-1, 1) -> (0, 1)
     face_colors = (smooth_face_normals + 1.0) / 2.0
     face_colors = np.clip(face_colors, 0, 1)
-    
+
     return {
         'points_2d': projected_points_2d,
         'faces': sorted_faces,
-        'face_colors': face_colors # RGB颜色数组
+        'face_colors': face_colors  # RGB颜色数组
     }
 
-def generate_aligned_normal_map(projection_result, output_path, fixed_limits, dpi=600):
+def generate_aligned_normal_map(projection_result, output_path, fixed_limits, image_size=1920):
     """
-    生成法线图 (使用 PolyCollection 绘制插值颜色)
+    生成法线图 (正交投影版)
+    输出尺寸：1920x1920 像素
     """
     points_2d = projection_result['points_2d']
     faces = projection_result['faces']
     face_colors = projection_result['face_colors']
-    
-    # 1. 创建固定尺寸画布 (10x10)
-    fig = plt.figure(figsize=(10, 10), dpi=dpi, facecolor='black')
-    
-    # 2. 填满 Axes
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_facecolor('black') # 背景纯黑
 
-    # 3. 准备顶点数据
+    # 创建固定尺寸的画布 (1920x1920 像素)
+    dpi = 100
+    fig = plt.figure(figsize=(image_size / dpi, image_size / dpi), dpi=dpi, facecolor='black')
+
+    # 填满 Axes
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_facecolor('black')  # 背景纯黑
+
+    # 准备顶点数据
     polys_verts = points_2d[faces]
-    
-    # 4. 绘制
+
+    # 绘制
     # edgecolors=face_colors 且 linewidths=0.5 用于消除三角形之间的黑色缝隙
     collection = PolyCollection(
-        polys_verts, 
-        facecolors=face_colors, 
+        polys_verts,
+        facecolors=face_colors,
         edgecolors=face_colors,
-        linewidths=0.2, # 微小的线宽以填补缝隙
+        linewidths=0.2,  # 微小的线宽以填补缝隙
         antialiaseds=True,
         rasterized=True
     )
     ax.add_collection(collection)
 
-    # 5. 应用统一边界 (关键)
+    # 应用统一边界
     min_x, max_x, min_y, max_y = fixed_limits
     ax.set_xlim(min_x, max_x)
     ax.set_ylim(min_y, max_y)
@@ -311,15 +316,16 @@ def generate_aligned_normal_map(projection_result, output_path, fixed_limits, dp
     ax.set_aspect('equal')
     ax.set_axis_off()
 
-    # 6. 保存
+    # 保存
     plt.savefig(output_path, dpi=dpi)
     plt.close()
-    print(f"  -> 法线图已保存: {output_path}")
+    print(f"  -> 法线图已保存: {output_path} ({image_size}x{image_size}px)")
 
 def main():
-    print("===== 法线图生成工具 (透视+光滑渲染+对齐) =====")
+    print("===== 法线图生成工具 (正交投影+光滑渲染+对齐) =====")
     print("功能：生成与深度图/纹理图完全重叠的法线图 (Normal Map)")
     print("      蓝色=正对相机, 光滑插值风格")
+    print("参数：输出1920x1920像素，比例尺 1mm = 20像素")
     print()
     
     try:
@@ -382,21 +388,21 @@ def main():
                     break
             except ValueError: pass
         
-        # 设置统一的投影参数 (与 Depth Map 脚本一致)
-        focal_length = 800
-        camera_distance = 200
-        
-        # 9. 执行投影计算 (计算几何 + 颜色)
-        print("\n正在计算牙列模型法线数据...")
-        tooth_res = project_mesh_for_smooth_normals(
+        # 设置正交投影参数
+        scale = 20.0  # 1mm = 20像素
+        image_size = 1920  # 输出图像尺寸
+
+        # 9. 执行正交投影计算 (计算几何 + 颜色)
+        print("\n正在计算牙列模型法线数据 (正交)...")
+        tooth_res = project_mesh_for_smooth_normals_orthographic(
             tooth_mesh, plane_params, keypoints, labels, project_only_teeth,
-            focal_length=focal_length, camera_distance=camera_distance
+            scale=scale
         )
-        
-        print("\n正在计算无牙颌模型法线数据...")
-        eden_res = project_mesh_for_smooth_normals(
+
+        print("\n正在计算无牙颌模型法线数据 (正交)...")
+        eden_res = project_mesh_for_smooth_normals_orthographic(
             eden_mesh, plane_params, keypoints, None, False,
-            focal_length=focal_length, camera_distance=camera_distance
+            scale=scale
         )
         
         # 10. 计算统一坐标边界 (Global Bounding Box)
@@ -438,16 +444,18 @@ def main():
         # 11. 生成法线图
         print("\n正在绘制图像...")
         base_name = os.path.splitext(os.path.basename(tooth_file))[0].replace('_aligned', '')
-        
+
         tooth_output = os.path.join(JAWPLANE_DIR, f"{base_name}_tooth_normal.png")
-        generate_aligned_normal_map(tooth_res, tooth_output, fixed_limits, dpi=600)
-        
+        generate_aligned_normal_map(tooth_res, tooth_output, fixed_limits, image_size=image_size)
+
         eden_output = os.path.join(JAWPLANE_DIR, f"{base_name}_eden_normal.png")
-        generate_aligned_normal_map(eden_res, eden_output, fixed_limits, dpi=600)
-        
+        generate_aligned_normal_map(eden_res, eden_output, fixed_limits, image_size=image_size)
+
         print("\n===== 法线图生成完成 =====")
         print(f"1. {tooth_output}")
         print(f"2. {eden_output}")
+        print(f"图像尺寸: {image_size}x{image_size} 像素")
+        print(f"比例尺: 1mm = {scale} 像素")
         print("提示：图片已生成，请检查颜色是否平滑 (无明显三角面片)。")
         
     except Exception as e:
