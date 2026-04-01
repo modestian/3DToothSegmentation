@@ -66,6 +66,8 @@ def list_files_in_directory(directory, extensions):
             ext = os.path.splitext(file)[1].lower()
             if ext in extensions:
                 matched_files.append(file)
+    # 按文件名字母顺序排序
+    matched_files.sort()
     return matched_files
 
 def select_file(title="选择文件", directory=None, filetypes=[("所有文件", "*.*")]):
@@ -302,6 +304,12 @@ def generate_aligned_depth_map(projection_result, output_path, fixed_limits, ima
     print(f"  -> 深度图已保存: {output_path} ({image_size}x{image_size}px)")
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='深度图生成工具 (正交投影版)')
+    parser.add_argument('--tooth', type=str, required=True, help='牙列模型文件路径')
+    parser.add_argument('--eden', type=str, required=True, help='无牙颌模型文件路径')
+    args = parser.parse_args()
+    
     print("===== 深度图生成工具 (正交投影版) =====")
     print("功能：生成与纹理投影图坐标系完全一致的深度图")
     print("      (白色=近/牙尖, 黑色=远/牙龈, 背景=黑)")
@@ -309,29 +317,17 @@ def main():
     print()
     
     try:
-        # 1. 选择牙列模型
-        tooth_file = select_file(
-            title="选择牙列模型 (tooth aligned)",
-            directory=ALIGNED_MESHES_DIR,
-            filetypes=[("OBJ模型文件", "*.obj"), ("所有文件", "*.*")]
-        )
-        if not tooth_file: return
+        # 1. 使用命令行参数获取文件路径
+        tooth_file = args.tooth
+        eden_file = args.eden
         
-        # 2. 选择无牙颌模型
-        eden_file = select_file(
-            title="选择无牙颌模型 (eden aligned)",
-            directory=ALIGNED_MESHES_DIR,
-            filetypes=[("OBJ模型文件", "*.obj"), ("所有文件", "*.*")]
-        )
-        if not eden_file: return
-        
-        # 3. 选择标签文件
-        labels_file = select_file(
-            title="选择牙列模型的标签文件",
-            directory=RESULT_DIR,
-            filetypes=[("JSON文件", "*.json"), ("所有文件", "*.*")]
-        )
-        if not labels_file: return
+        # 2. 自动查找对应的标签文件
+        base_name = os.path.splitext(os.path.basename(tooth_file))[0]
+        labels_file = os.path.join(RESULT_DIR, f"{base_name}_results.json")
+        if not os.path.exists(labels_file):
+            print(f"错误: 找不到对应的标签文件 {labels_file}")
+            return
+        print(f"自动选择标签文件: {labels_file}")
         
         # 4. 加载模型
         print("\n正在处理模型...")
@@ -355,18 +351,9 @@ def main():
         plane_params = (a, b, c, d, normal)
         print(f"𬌗平面法线: {normal}")
         
-        # 8. 用户选择投影范围
-        print("\n投影范围选择:")
-        print("1. 只投影牙列 (推荐)")
-        print("2. 投影所有内容")
-        project_only_teeth = False
-        while True:
-            try:
-                choice = int(input("请输入选择 (默认1): ") or 1)
-                if choice in [1, 2]:
-                    project_only_teeth = (choice == 1)
-                    break
-            except ValueError: pass
+        # 8. 固定投影范围：只投影牙列
+        project_only_teeth = True
+        print("\n投影范围: 只投影牙列")
         
         # 设置正交投影参数
         scale = 20.0  # 1mm = 20像素

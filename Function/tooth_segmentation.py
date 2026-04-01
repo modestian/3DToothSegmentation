@@ -225,12 +225,10 @@ def main():
     model_dir = os.path.join(project_root, '3dteethseg', 'ckpts(new)')
     save_dir = os.path.join(project_root, 'ResultJson')
     converted_obj_dir = os.path.join(project_root, 'ConvertedOBJ')
-    denoised_obj_dir = os.path.join(project_root, 'DenoisedOBJ')
     aligned_meshes_dir = os.path.join(project_root, 'AlignedMeshes')
     align_script_path = os.path.join(project_root, 'Function', 'rotate_direction.py')
-    denoise_script_path = os.path.join(project_root, 'Function', 'headless_denoise.py')
 
-    for d in [converted_obj_dir, denoised_obj_dir, aligned_meshes_dir, save_dir]:
+    for d in [converted_obj_dir, aligned_meshes_dir, save_dir]:
         os.makedirs(d, exist_ok=True)
 
     log_item("数据目录", data_dir)
@@ -288,22 +286,7 @@ def main():
         converted_files.append((obj_file, model_file))
         print(f"\r  [{Style.GREEN}OK{Style.ENDC}] 处理: {fname:<40} -> OBJ Ready")
     
-    # ----------------------------
-    # 第二阶段：去噪 (Denoising)
-    # ----------------------------
-    log_section("2. 自动去噪 (Auto Denoising)")
-    print(f"  {Style.BLUE}>>> 正在调用 headless_denoise.py ...{Style.ENDC}")
-    try:
-        start_time = time.time()
-        result = subprocess.run(
-            [sys.executable, denoise_script_path, '--all'],
-            check=True, capture_output=True, text=True
-        )
-        elapsed = time.time() - start_time
-        log_success(f"去噪完成 (耗时 {elapsed:.1f}s)")
-    except subprocess.CalledProcessError as e:
-        log_error("去噪脚本执行失败，将使用原始文件继续。")
-        if e.stderr: print(f"{Style.FAIL}{e.stderr}{Style.ENDC}")
+
 
     # ----------------------------
     # 第三阶段：方向对齐 (Alignment)
