@@ -15,6 +15,7 @@ import os
 import json
 import matplotlib.pyplot as plt
 from matplotlib.tri import Triangulation
+from matplotlib.collections import PolyCollection
 from PIL import Image
 
 # 设置PIL允许的最大图像像素限制
@@ -280,14 +281,28 @@ def generate_aligned_depth_map(projection_result, output_path, fixed_limits, ima
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_facecolor('black')
 
-    # 创建三角网格
-    triang = Triangulation(x, y, triangles=faces)
-
-    # 绘制深度图 (Gouraud Shading)
-    # cmap='gray': 标准灰度，小值=黑，大值=白
-    # z_depth: 牙尖(近)Z值大=白，深处(远)Z值小=黑
-    collection = ax.tripcolor(triang, z, shading='gouraud', cmap='gray',
-                             vmin=z_min, vmax=z_max, rasterized=True)
+    # 计算每个面的平均深度值用于颜色映射
+    face_depths = (z[faces[:, 0]] + z[faces[:, 1]] + z[faces[:, 2]]) / 3.0
+    
+    # 归一化深度值到 [0, 1] 范围
+    face_depths_normalized = (face_depths - z_min) / (z_max - z_min)
+    face_depths_normalized = np.clip(face_depths_normalized, 0, 1)
+    
+    # 准备顶点数据用于 PolyCollection
+    polys_verts = points_2d[faces]
+    
+    # 使用 PolyCollection 绘制，设置边缘参数消除黑线
+    collection = PolyCollection(
+        polys_verts,
+        array=face_depths_normalized,
+        cmap='gray',
+        edgecolors='face',
+        linewidths=0.2,
+        antialiaseds=True,
+        rasterized=True
+    )
+    collection.set_clim(0, 1)
+    ax.add_collection(collection)
 
     # 应用统一的坐标边界
     min_x, max_x, min_y, max_y = fixed_limits
