@@ -1,21 +1,18 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-深度图生成工具 (修复版)
+深度图生成工具 (Z-Buffer版)
 功能：
 1. 加载旋转后的牙列模型和无牙颌模型
-2. 使用与纹理投影(代码2)完全一致的透视投影参数和坐标系
-3. 使用 Gouraud Shading 生成平滑的深度图
-4. 确保输出的图片与纹理投影图片坐标系一致、视野一致，可完美重叠
+2. 使用正交投影，保持模型相对大小关系
+3. 使用 Z-Buffer 光栅化生成无黑线的深度图
+4. 输出图片与纹理投影图坐标系一致、视野一致
 """
 
 import numpy as np
 import trimesh
 import os
 import json
-import matplotlib.pyplot as plt
-from matplotlib.tri import Triangulation
-from matplotlib.collections import PolyCollection
 from PIL import Image
 
 # 设置PIL允许的最大图像像素限制
@@ -229,7 +226,7 @@ def project_mesh_for_depth_orthographic(mesh, plane_params, keypoints, labels=No
 
     # --- 3. 背面剔除 ---
     face_dots = np.dot(face_normals, z_axis_world)
-    visible_mask = face_dots > 0.0  # 只保留朝向相机的面
+    visible_mask = face_dots > -0.2  # 放宽阈值，与纹理投影代码一致
     visible_faces = faces[visible_mask]
 
     # --- 4. 深度排序 ---
@@ -245,86 +242,115 @@ def project_mesh_for_depth_orthographic(mesh, plane_params, keypoints, labels=No
     return {
         'points_2d': projected_points_2d,
         'faces': sorted_faces,
-        'vertex_depths': z_depth  # 返回顶点深度用于 Gouraud Shading
+        'vertex_depths': z_depth
     }
+
+def rasterize_depth_zbuffer(points_2d, vertex_depths, faces, fixed_limits, image_size=1920):
+    """
+    Z-Buffer 软件光栅化深度图
+    - 每个像素只保留最近（Z最大）的三角形片元
+    - Gouraud Shading：通过重心坐标插值顶点深度
+    - 无黑线：正确处理遮挡关系
+    - 保持纵横比：与 matplotlib 的 set_aspect('equal') 行为一致
+    """
+    min_x, max_x, min_y, max_y = fixed_limits
+
+    # fixed_limits 是正方形，边长为 max_x - min_x = max_y - min_y
+    # 与 matplotlib 的 set_xlim/set_ylim 行为一致
+    side_length = max_x - min_x
+    
+    print(f"    fixed_limits: X=[{min_x:.1f}, {max_x:.1f}], Y=[{min_y:.1f}, {max_y:.1f}]")
+    print(f"    side_length: {side_length:.1f}, image_size: {image_size}")
+    
+    # 坐标到像素的映射：[min_x, max_x] -> [0, image_size]
+    # 这与 matplotlib 的行为完全一致
+    px = (points_2d[:, 0] - min_x) / side_length * image_size
+    py = (points_2d[:, 1] - min_y) / side_length * image_size
+    pz = vertex_depths.astype(np.float32)
+
+    z_buffer = np.full((image_size, image_size), -np.inf, dtype=np.float32)
+
+    total_faces = len(faces)
+    for idx, face in enumerate(faces):
+        if idx % 5000 == 0:
+            print(f"    光栅化进度: {idx}/{total_faces} ({100*idx/total_faces:.1f}%)")
+        
+        i0, i1, i2 = face
+        x0, y0, z0 = px[i0], py[i0], pz[i0]
+        x1, y1, z1 = px[i1], py[i1], pz[i1]
+        x2, y2, z2 = px[i2], py[i2], pz[i2]
+
+        xmin = max(0, int(np.floor(min(x0, x1, x2))))
+        xmax = min(image_size - 1, int(np.ceil(max(x0, x1, x2))))
+        ymin = max(0, int(np.floor(min(y0, y1, y2))))
+        ymax = min(image_size - 1, int(np.ceil(max(y0, y1, y2))))
+        if xmin > xmax or ymin > ymax:
+            continue
+
+        xs = np.arange(xmin, xmax + 1, dtype=np.float32)
+        ys = np.arange(ymin, ymax + 1, dtype=np.float32)
+        gx, gy = np.meshgrid(xs, ys)
+
+        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(denom) < 1e-10:
+            continue
+
+        w0 = ((y1 - y2) * (gx - x2) + (x2 - x1) * (gy - y2)) / denom
+        w1 = ((y2 - y0) * (gx - x2) + (x0 - x2) * (gy - y2)) / denom
+        w2 = 1.0 - w0 - w1
+
+        inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+        if not np.any(inside):
+            continue
+
+        z_interp = w0 * z0 + w1 * z1 + w2 * z2
+
+        region = z_buffer[ymin:ymax + 1, xmin:xmax + 1]
+        update_mask = inside & (z_interp > region)
+        region[update_mask] = z_interp[update_mask]
+        z_buffer[ymin:ymax + 1, xmin:xmax + 1] = region
+
+    return z_buffer
 
 def generate_aligned_depth_map(projection_result, output_path, fixed_limits, image_size=1920):
     """
-    生成深度图 (正交投影版)
-    1. 使用 Gouraud Shading 保证平滑
-    2. 输出尺寸：1920x1920 像素
+    生成深度图（Z-Buffer 版，无黑线伪影）
+    保持正交投影和比例关系不变
     """
     points_2d = projection_result['points_2d']
     vertex_depths = projection_result['vertex_depths']
     faces = projection_result['faces']
 
-    x = points_2d[:, 0]
-    y = points_2d[:, 1]
-    z = vertex_depths
-
-    # 计算深度显示的动态范围 (基于可见面)
+    # 与 matplotlib 版本一致：基于顶点深度计算范围
     active_indices = np.unique(faces)
-    active_z = z[active_indices]
-
-    # 动态计算 z_min 和 z_max，防止噪点影响
-    # z_depth: 较大的值 = 离相机近 (牙尖/白)，较小的值 = 离相机远 (深处/黑)
+    active_z = vertex_depths[active_indices]
     z_min = np.percentile(active_z, 1)
     z_max = np.percentile(active_z, 99)
+    print(f"  -> 深度范围: {z_min:.2f} (远/黑) - {z_max:.2f} (近/白)")
 
-    print(f"  -> 深度范围: {z_min:.2f} (远/深处/黑) - {z_max:.2f} (近/牙尖/白)")
-
-    # 创建固定尺寸的画布 (1920x1920 像素)
-    dpi = 100
-    fig = plt.figure(figsize=(image_size / dpi, image_size / dpi), dpi=dpi, facecolor='black')
-
-    # 手动添加填满整个画布的 Axes
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_facecolor('black')
-
-    # 计算每个面的平均深度值用于颜色映射
-    face_depths = (z[faces[:, 0]] + z[faces[:, 1]] + z[faces[:, 2]]) / 3.0
-    
-    # 归一化深度值到 [0, 1] 范围
-    face_depths_normalized = (face_depths - z_min) / (z_max - z_min)
-    face_depths_normalized = np.clip(face_depths_normalized, 0, 1)
-    
-    # 准备顶点数据用于 PolyCollection
-    polys_verts = points_2d[faces]
-    
-    # 使用 PolyCollection 绘制，设置边缘参数消除黑线
-    collection = PolyCollection(
-        polys_verts,
-        array=face_depths_normalized,
-        cmap='gray',
-        edgecolors='face',
-        linewidths=0.2,
-        antialiaseds=True,
-        rasterized=True
+    print("  -> 正在进行 Z-Buffer 光栅化...")
+    z_buffer = rasterize_depth_zbuffer(
+        points_2d, vertex_depths, faces, fixed_limits, image_size
     )
-    collection.set_clim(0, 1)
-    ax.add_collection(collection)
 
-    # 应用统一的坐标边界
-    min_x, max_x, min_y, max_y = fixed_limits
-    ax.set_xlim(min_x, max_x)
-    ax.set_ylim(min_y, max_y)
+    valid_mask = np.isfinite(z_buffer)
+    if not np.any(valid_mask):
+        print("  警告：没有可见像素！")
+        return
 
-    ax.set_aspect('equal')
-    ax.set_axis_off()
+    # 使用与 matplotlib 版本相同的深度范围进行归一化
+    depth_norm = np.zeros((image_size, image_size), dtype=np.uint8)
+    if z_max > z_min:
+        normalized = np.clip((z_buffer - z_min) / (z_max - z_min), 0, 1)
+        depth_norm[valid_mask] = (normalized[valid_mask] * 255).astype(np.uint8)
 
-    # 保存
-    plt.savefig(output_path, dpi=dpi)
-    plt.close()
+    depth_norm = np.flipud(depth_norm)
 
+    img = Image.fromarray(depth_norm, mode='L')
+    img.save(output_path)
     print(f"  -> 深度图已保存: {output_path} ({image_size}x{image_size}px)")
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(description='深度图生成工具 (正交投影版)')
-    parser.add_argument('--tooth', type=str, required=True, help='牙列模型文件路径')
-    parser.add_argument('--eden', type=str, required=True, help='无牙颌模型文件路径')
-    args = parser.parse_args()
-    
     print("===== 深度图生成工具 (正交投影版) =====")
     print("功能：生成与纹理投影图坐标系完全一致的深度图")
     print("      (白色=近/牙尖, 黑色=远/牙龈, 背景=黑)")
@@ -332,17 +358,29 @@ def main():
     print()
     
     try:
-        # 1. 使用命令行参数获取文件路径
-        tooth_file = args.tooth
-        eden_file = args.eden
+        # 1. 选择牙列模型
+        tooth_file = select_file(
+            title="选择牙列模型 (tooth aligned)",
+            directory=ALIGNED_MESHES_DIR,
+            filetypes=[("OBJ模型文件", "*.obj"), ("所有文件", "*.*")]
+        )
+        if not tooth_file: return
         
-        # 2. 自动查找对应的标签文件
-        base_name = os.path.splitext(os.path.basename(tooth_file))[0]
-        labels_file = os.path.join(RESULT_DIR, f"{base_name}_results.json")
-        if not os.path.exists(labels_file):
-            print(f"错误: 找不到对应的标签文件 {labels_file}")
-            return
-        print(f"自动选择标签文件: {labels_file}")
+        # 2. 选择无牙颌模型
+        eden_file = select_file(
+            title="选择无牙颌模型 (eden aligned)",
+            directory=ALIGNED_MESHES_DIR,
+            filetypes=[("OBJ模型文件", "*.obj"), ("所有文件", "*.*")]
+        )
+        if not eden_file: return
+        
+        # 3. 选择标签文件
+        labels_file = select_file(
+            title="选择牙列模型的标签文件",
+            directory=RESULT_DIR,
+            filetypes=[("JSON文件", "*.json"), ("所有文件", "*.*")]
+        )
+        if not labels_file: return
         
         # 4. 加载模型
         print("\n正在处理模型...")
@@ -372,7 +410,7 @@ def main():
         
         # 设置正交投影参数
         scale = 20.0  # 1mm = 20像素
-        image_size = 1920  # 输出图像尺寸
+        image_size = 1280  # 输出图像尺寸
 
         # 9. 执行正交投影计算
         print("\n正在计算牙列模型投影数据 (正交)...")
