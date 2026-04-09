@@ -425,8 +425,8 @@ def main():
             scale=scale
         )
         
-        # 10. 计算统一坐标边界 (Global Bounding Box) - 核心对齐逻辑
-        print("\n计算统一坐标边界...")
+        # 10. 计算统一坐标边界 - 只基于牙列模型，确保牙列大小始终一致
+        print("\n计算统一坐标边界 (仅基于牙列模型)...")
         
         def get_bounds(res):
             pts = res['points_2d'][res['faces']] 
@@ -434,14 +434,17 @@ def main():
             if len(pts_flat) == 0: return 0, 0, 0, 0
             return pts_flat[:,0].min(), pts_flat[:,0].max(), pts_flat[:,1].min(), pts_flat[:,1].max()
             
+        # 只使用牙列模型的边界，确保牙列大小始终一致
         t_min_x, t_max_x, t_min_y, t_max_y = get_bounds(tooth_res)
-        e_min_x, e_max_x, e_min_y, e_max_y = get_bounds(eden_res)
         
-        # 取并集
-        global_min_x = min(t_min_x, e_min_x)
-        global_max_x = max(t_max_x, e_max_x)
-        global_min_y = min(t_min_y, e_min_y)
-        global_max_y = max(t_max_y, e_max_y)
+        # 不再考虑无牙颌边界，保证牙列大小固定
+        # e_min_x, e_max_x, e_min_y, e_max_y = get_bounds(eden_res)
+        
+        # 只使用牙列边界
+        global_min_x = t_min_x
+        global_max_x = t_max_x
+        global_min_y = t_min_y
+        global_max_y = t_max_y
         
         # 强制正方形 (以长边为准)
         center_x = (global_min_x + global_max_x) / 2
