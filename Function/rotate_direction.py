@@ -204,9 +204,12 @@ def main():
     if args.input:
         process_file(args.input)
     elif args.all:
-        files = [f for f in os.listdir(INPUT_DIR) if f.lower().endswith('.obj')]
+        files = sorted(
+            f for f in os.listdir(INPUT_DIR)
+            if 'tooth' in f.lower() and f.lower().endswith('.obj')
+        )
         if not files:
-            print(f"{INPUT_DIR} 目录下没有OBJ文件")
+            print(f"{INPUT_DIR} 目录下没有文件名包含 tooth 的OBJ文件")
             return
         for f in files:
             process_file(f)

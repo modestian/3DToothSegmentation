@@ -1,6 +1,5 @@
 import sys
 import os
-import glob
 import tempfile
 import numpy as np
 import subprocess
@@ -140,44 +139,8 @@ def preprocess_model_file(input_file, output_dir):
     base_name = os.path.splitext(file_name)[0]
     output_file_path = os.path.join(output_dir, f"{base_name}.obj")
     
-    jaw_info = None
-    file_lower = base_name.lower()
-    if 'upper' in file_lower: jaw_info = 'upper'
-    elif 'lower' in file_lower: jaw_info = 'lower'
-    
-    # 辅助函数：添加 jaw 注释
-    def add_jaw_comment(fpath, j_info):
-        if not j_info: return
-        try:
-            with open(fpath, 'r') as f: lines = f.readlines()
-            if lines and lines[0].strip().startswith('#'):
-                lines.insert(1, f"# {j_info}\n")
-            else:
-                lines.insert(0, f"# {j_info}\n")
-            with open(fpath, 'w') as f: f.writelines(lines)
-        except Exception:
-            pass
-
     # 如果已经是 OBJ
     if file_ext == '.obj':
-        has_jaw_comment = False
-        try:
-            with open(input_file, 'r') as f:
-                first_line = f.readline().strip()
-                if first_line.startswith('#') and ('upper' in first_line.lower() or 'lower' in first_line.lower()):
-                    has_jaw_comment = True
-                    if 'upper' in first_line.lower(): jaw_info = 'upper'
-                    elif 'lower' in first_line.lower(): jaw_info = 'lower'
-        except Exception: pass
-        
-        if not has_jaw_comment and jaw_info:
-            try:
-                shutil.copy2(input_file, output_file_path)
-                add_jaw_comment(output_file_path, jaw_info)
-                return output_file_path, True
-            except Exception:
-                pass # Fallback to simple copy
-        
         try:
             shutil.copy2(input_file, output_file_path)
             return output_file_path, True
@@ -193,8 +156,6 @@ def preprocess_model_file(input_file, output_dir):
             mesh.visual.vertex_colors = colors
         
         mesh.export(output_file_path)
-        if jaw_info:
-            add_jaw_comment(output_file_path, jaw_info)
         
         return output_file_path, True
         
@@ -244,14 +205,21 @@ def main():
         return
 
     # 扫描文件
-    supported_extensions = ['*.obj', '*.stl', '*.ply', '*.off']
-    model_files = []
-    for ext in supported_extensions:
-        model_files.extend(glob.glob(os.path.join(data_dir, ext)))
-    model_files = list(set(model_files))
+    if not os.path.isdir(data_dir):
+        log_warning(f"输入目录不存在: {data_dir}")
+        return
+
+    supported_extensions = {'.obj', '.stl', '.ply', '.off'}
+    model_files = sorted(
+        os.path.join(data_dir, file_name)
+        for file_name in os.listdir(data_dir)
+        if 'tooth' in file_name.lower()
+        and os.path.splitext(file_name)[1].lower() in supported_extensions
+        and os.path.isfile(os.path.join(data_dir, file_name))
+    )
     
     if not model_files:
-        log_warning(f"在 {data_dir} 未找到3D模型文件。")
+        log_warning(f"在 {data_dir} 未找到文件名包含 tooth 的3D模型文件。")
         return
     else:
         log_success(f"找到 {len(model_files)} 个待处理文件")
