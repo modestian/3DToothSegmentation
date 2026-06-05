@@ -29,7 +29,9 @@ def clustering_points(moved_points, method, num_of_clusters=None):
         elif method=="aggl":
             clustering = AgglomerativeClustering(num_of_clusters[batch_idx]).fit(moved_points[batch_idx])
         elif method=="kmeans":
-            clustering = KMeans(num_of_clusters[batch_idx], init="k-means++").fit(moved_points[batch_idx])
+            clustering = KMeans(
+                num_of_clusters[batch_idx], init="k-means++", n_init=10
+            ).fit(moved_points[batch_idx])
         elif method=="mean_shift":
             clustering = MeanShift(bandwidth=0.05).fit(moved_points[batch_idx])
         else:
@@ -58,7 +60,9 @@ def get_eg_values(points):
 def find_k_kmeans(x, DEBUG=False):
     inertia_arr = []
     for k in range(1, 8):
-        kmeans = KMeans(n_clusters=k, random_state=0, init="k-means++").fit(x)
+        kmeans = KMeans(
+            n_clusters=k, random_state=0, init="k-means++", n_init=10
+        ).fit(x)
         inertia_arr.append(kmeans.inertia_)
     inertia_arr = np.array(inertia_arr)
     diff_arr = np.diff(inertia_arr)

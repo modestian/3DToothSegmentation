@@ -4,7 +4,7 @@
 三维义齿模型方向旋转工具 (修正版 - Y轴指向牙弓开口/后方)
 
 功能：基于PCA自动分析牙列主轴，并将模型旋转至标准右手坐标系
-- 坐标原点：移至模型质心
+- 旋转中心：模型质心，输出保留旋转前的质心位置
 - Z轴 (正): 垂直向上 (牙尖/咬合面方向)
 - Y轴 (正): 指向牙弓开口/咽喉方向 (即：与牙弓凸方向相反)
 - Y轴 (负): 指向牙弓凸方向 (前牙)
@@ -16,6 +16,7 @@ import sys
 import numpy as np
 import trimesh
 import argparse
+import time
 
 # 设置项目根目录
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,7 +30,8 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 def load_mesh(file_path):
     """加载模型并预处理"""
     try:
-        mesh = trimesh.load_mesh(file_path)
+        # 分割结果按顶点顺序写出，因此旋转阶段不能合并或重排顶点。
+        mesh = trimesh.load_mesh(file_path, process=False, maintain_order=True)
         if isinstance(mesh, trimesh.Scene):
             print("检测到 Scene 对象，正在合并为单网格...")
             mesh = mesh.dump(concatenate=True)
@@ -72,8 +74,9 @@ def align_mesh_pca(mesh):
     1. Z轴朝上
     2. Y轴朝后 (与凸方向相反)
     """
-    # 1. 归一化位置：移至原点
-    mesh.vertices -= mesh.centroid
+    # 1. 归一化位置：移至原点。旋转后恢复原质心，与 Function-b 保持一致。
+    original_centroid = mesh.centroid.copy()
+    mesh.vertices -= original_centroid
     
     # 2. 获取PCA主轴
     axes, _ = compute_principal_axes(mesh)
@@ -162,6 +165,9 @@ def align_mesh_pca(mesh):
     transform = np.eye(4)
     transform[:3, :3] = rotation_matrix
     mesh.apply_transform(transform)
+
+    # 6. 恢复到旋转前的质心位置
+    mesh.vertices += original_centroid
     
     print("对齐结果总结:")
     print("  +Z: 上方 (牙尖)")
@@ -171,39 +177,52 @@ def align_mesh_pca(mesh):
     return mesh
 
 
-def process_file(input_file):
+def process_file(input_file, force=False):
     input_path = os.path.join(INPUT_DIR, input_file)
     if not os.path.exists(input_path):
         print(f"错误：文件不存在 - {input_path}")
-        return
+        return False
+
+    base_name = os.path.splitext(input_file)[0]
+    output_file = f"{base_name}_aligned.obj"
+    output_path = os.path.join(OUTPUT_DIR, output_file)
+
+    newest_dependency = max(os.path.getmtime(input_path), os.path.getmtime(__file__))
+    if not force and os.path.exists(output_path) and os.path.getmtime(output_path) >= newest_dependency:
+        print(f"跳过未变化模型: {input_file} -> {output_file}")
+        return True
 
     print(f"\n正在处理: {input_file}")
+    start_time = time.time()
     try:
         mesh = load_mesh(input_path)
         mesh = align_mesh_pca(mesh)
-        
-        base_name = os.path.splitext(input_file)[0]
-        output_file = f"{base_name}_aligned.obj"
-        output_path = os.path.join(OUTPUT_DIR, output_file)
-        
+
         mesh.export(output_path)
-        print(f"已保存至: {output_path}")
-        
+        print(f"已保存至: {output_path} ({time.time() - start_time:.1f}s)")
+        return True
     except Exception as e:
         print(f"处理出错: {e}")
         import traceback
         traceback.print_exc()
+        return False
 
 
 def main():
     parser = argparse.ArgumentParser(description='三维义齿模型方向旋转工具 (从ConvertedOBJ读取)')
-    parser.add_argument('--input', type=str, help='输入模型文件名')
+    parser.add_argument('--input', nargs='+', help='一个或多个输入模型文件名')
     parser.add_argument('--all', action='store_true', help='处理所有OBJ文件')
+    parser.add_argument('--force', action='store_true', help='强制重新生成已存在的对齐模型')
     args = parser.parse_args()
-    
+
+    succeeded = True
     if args.input:
-        process_file(args.input)
+        for input_file in args.input:
+            succeeded = process_file(input_file, force=args.force) and succeeded
     elif args.all:
+        if not os.path.isdir(INPUT_DIR):
+            print(f"输入目录不存在: {INPUT_DIR}")
+            sys.exit(1)
         files = sorted(
             f for f in os.listdir(INPUT_DIR)
             if 'tooth' in f.lower() and f.lower().endswith('.obj')
@@ -212,9 +231,12 @@ def main():
             print(f"{INPUT_DIR} 目录下没有文件名包含 tooth 的OBJ文件")
             return
         for f in files:
-            process_file(f)
+            succeeded = process_file(f, force=args.force) and succeeded
     else:
         parser.print_help()
+
+    if not succeeded:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

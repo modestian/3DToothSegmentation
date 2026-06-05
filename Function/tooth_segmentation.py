@@ -1,7 +1,5 @@
 import sys
 import os
-import tempfile
-import numpy as np
 import subprocess
 import time
 
@@ -133,7 +131,8 @@ def check_dependencies():
 def preprocess_model_file(input_file, output_dir):
     import trimesh
     import shutil
-    
+
+    os.makedirs(output_dir, exist_ok=True)
     file_ext = os.path.splitext(input_file)[1].lower()
     file_name = os.path.basename(input_file)
     base_name = os.path.splitext(file_name)[0]
@@ -144,24 +143,27 @@ def preprocess_model_file(input_file, output_dir):
         try:
             shutil.copy2(input_file, output_file_path)
             return output_file_path, True
-        except Exception:
-            return input_file, False
+        except Exception as e:
+            log_error(f"OBJ复制失败 {file_name}: {e}")
+            return None, False
     
     # 转换非 OBJ 文件
-    os.makedirs(output_dir, exist_ok=True)
     try:
-        mesh = trimesh.load(input_file)
-        if hasattr(mesh, 'vertices'):
-            colors = np.ones((len(mesh.vertices), 3)) * 0.50196078
-            mesh.visual.vertex_colors = colors
-        
+        mesh = trimesh.load_mesh(input_file, process=False)
+        if isinstance(mesh, trimesh.Scene):
+            mesh = mesh.dump(concatenate=True)
+        if not isinstance(mesh, trimesh.Trimesh):
+            raise TypeError(f"无法转换为三角网格: {type(mesh)}")
+
         mesh.export(output_file_path)
-        
+        if not os.path.isfile(output_file_path) or os.path.getsize(output_file_path) == 0:
+            raise IOError("OBJ导出结果不存在或为空")
+
         return output_file_path, True
-        
+
     except Exception as e:
         log_error(f"文件转换失败 {file_name}: {e}")
-        return input_file, False
+        return None, False
 
 def main():
     print_banner()
@@ -195,6 +197,12 @@ def main():
     log_item("数据目录", data_dir)
     log_item("模型目录", model_dir)
     log_item("输出目录", save_dir)
+
+    default_jaw = os.environ.get('TOOTH_JAW', 'upper').strip().lower()
+    if default_jaw not in {'upper', 'lower'}:
+        log_error("环境变量 TOOTH_JAW 只能是 upper 或 lower。")
+        return
+    log_item("无颌型文件名默认值", default_jaw)
 
     # 检查模型文件
     tgnet_fps_path = os.path.join(model_dir, 'tgnet_fps.h5')
@@ -236,7 +244,7 @@ def main():
         
         print(f"  {Style.BLUE}⏳ 正在加载 Neural Network Weights...{Style.ENDC}", end="\r")
         model = make_inference_pipeline('tgnet', [tgnet_fps_path, tgnet_bdl_path])
-        pred_obj = ScanSegmentation(model)
+        pred_obj = ScanSegmentation(model, default_jaw=default_jaw)
         print(f"  {Style.GREEN}✔ Neural Network Weights 加载完成      {Style.ENDC}")
     except Exception as e:
         log_error(f"模型加载崩溃: {e}")
@@ -251,32 +259,39 @@ def main():
         fname = os.path.basename(model_file)
         print(f"  [{i+1}/{len(model_files)}] 处理: {fname:<40}", end="")
         obj_file, is_converted = preprocess_model_file(model_file, converted_obj_dir)
-        converted_files.append((obj_file, model_file))
-        print(f"\r  [{Style.GREEN}OK{Style.ENDC}] 处理: {fname:<40} -> OBJ Ready")
+        if is_converted and obj_file and os.path.isfile(obj_file):
+            converted_files.append((obj_file, model_file))
+            print(f"\r  [{Style.GREEN}OK{Style.ENDC}] 处理: {fname:<40} -> OBJ Ready")
+        else:
+            print(f"\r  [{Style.FAIL}NO{Style.ENDC}] 处理: {fname:<40} -> 已跳过")
+
+    if not converted_files:
+        log_error("没有成功转换为 OBJ 的模型，停止处理。")
+        return
     
 
 
     # ----------------------------
-    # 第三阶段：方向对齐 (Alignment)
+    # 第二阶段：方向对齐 (Alignment)
     # ----------------------------
-    log_section("3. 方向对齐 (Orientation Alignment)")
-    print(f"  {Style.BLUE}>>> 正在调用 rotate_direction.py ...{Style.ENDC}")
+    log_section("2. 方向对齐 (Orientation Alignment)")
+    print(f"  {Style.BLUE}>>> 正在旋转本次输入的 {len(converted_files)} 个模型...{Style.ENDC}")
     try:
         start_time = time.time()
-        result = subprocess.run(
-            [sys.executable, align_script_path, "--all"],
-            check=True, capture_output=True, text=True
+        converted_names = [os.path.basename(path) for path, _ in converted_files]
+        subprocess.run(
+            [sys.executable, align_script_path, "--input", *converted_names],
+            check=True,
         )
         elapsed = time.time() - start_time
         log_success(f"对齐完成 (耗时 {elapsed:.1f}s)")
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
         log_error("对齐脚本执行失败，将使用原始文件继续。")
-        if e.stderr: print(f"{Style.FAIL}{e.stderr}{Style.ENDC}")
 
     # ----------------------------
-    # 第四阶段：模型推理 (Inference)
+    # 第三阶段：模型推理 (Inference)
     # ----------------------------
-    log_section("4. 分割推理 (Inference)")
+    log_section("3. 分割推理 (Inference)")
     
     for i, (converted_file, original_file) in enumerate(converted_files):
         # 寻找最佳输入源
@@ -295,6 +310,10 @@ def main():
             src_type = "RawConv"
             # 回退到原始文件名
             json_base_name = os.path.basename(original_file).split('.')[0]
+
+        if not os.path.isfile(segmentation_file) or not segmentation_file.lower().endswith('.obj'):
+            print(f"  [{i+1}/{len(converted_files)}] {Style.FAIL}跳过{Style.ENDC}: 无有效OBJ输入 {segmentation_file}")
+            continue
         
         output_file = os.path.join(save_dir, f"{json_base_name}_results.json")
             

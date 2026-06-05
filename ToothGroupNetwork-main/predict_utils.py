@@ -17,12 +17,15 @@ class NpEncoder(json.JSONEncoder):
 
 
 class ScanSegmentation():  # SegmentationAlgorithm is not inherited in this class anymore
-    def __init__(self, model):
+    def __init__(self, model, default_jaw=None):
         """
         Write your own input validators here
         Initialize your model etc.
         """
         self.chl_pipeline = model
+        if default_jaw not in (None, "upper", "lower"):
+            raise ValueError("default_jaw must be 'upper', 'lower', or None")
+        self.default_jaw = default_jaw
 
         #self.model = load_model()
         #sef.device = "cuda"
@@ -118,12 +121,21 @@ class ScanSegmentation():  # SegmentationAlgorithm is not inherited in this clas
             #mesh = trimesh.load(scan_path, process=False)
             pred_result = self.chl_pipeline(scan_path)
             jaw = self.get_jaw(scan_path)
+            if jaw is None and self.default_jaw is not None:
+                jaw = self.default_jaw
+                print(
+                    f"warning: 文件名未包含 upper/lower，"
+                    f"使用默认颌型: {self.default_jaw}"
+                )
             if jaw == "lower":
                 pred_result["sem"][pred_result["sem"]>0] += 20
             elif jaw=="upper":
                 pass
             else:
-                raise Exception("jaw name error")
+                raise Exception(
+                    "jaw name error: 文件名需包含 upper/lower，"
+                    "或在创建 ScanSegmentation 时设置 default_jaw"
+                )
             print("jaw processed is:", jaw)
         except Exception as e:
             print(str(e))
