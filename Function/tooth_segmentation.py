@@ -189,9 +189,13 @@ def main():
     save_dir = os.path.join(project_root, 'ResultJson')
     converted_obj_dir = os.path.join(project_root, 'ConvertedOBJ')
     aligned_meshes_dir = os.path.join(project_root, 'AlignedMeshes')
+    colored_ply_dir = os.path.join(project_root, 'ColoredPLY')
     align_script_path = os.path.join(project_root, 'Function', 'rotate_direction.py')
+    visualize_script_path = os.path.join(
+        project_root, 'ToothGroupNetwork-main', 'simple_tooth_visualize.py'
+    )
 
-    for d in [converted_obj_dir, aligned_meshes_dir, save_dir]:
+    for d in [converted_obj_dir, aligned_meshes_dir, save_dir, colored_ply_dir]:
         os.makedirs(d, exist_ok=True)
 
     log_item("数据目录", data_dir)
@@ -327,6 +331,24 @@ def main():
             pred_obj.process(segmentation_file, output_file)
             elapsed = time.time() - start_time
             print(f"      └─ {Style.GREEN}成功{Style.ENDC} -> {os.path.basename(output_file)} ({elapsed:.2f}s)")
+
+            ply_output = os.path.join(
+                colored_ply_dir, f"{display_name}_colored_model.ply"
+            )
+            try:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        visualize_script_path,
+                        '--mesh_path', segmentation_file,
+                        '--pred_json_path', output_file,
+                        '--output_file', ply_output,
+                    ],
+                    check=True,
+                )
+                print(f"      └─ {Style.GREEN}PLY{Style.ENDC} -> {ply_output}")
+            except subprocess.CalledProcessError:
+                log_warning(f"PLY生成失败: {display_name}")
         except Exception as e:
             print(f"      └─ {Style.FAIL}失败{Style.ENDC}: {str(e)}")
             import traceback
@@ -336,47 +358,8 @@ def main():
     print(f"  OBJ 转换目录 : {converted_obj_dir}")
     print(f"  对齐网格目录 : {aligned_meshes_dir}")
     print(f"  JSON 结果目录: {save_dir}")
+    print(f"  彩色 PLY 目录: {colored_ply_dir}")
     log_success("所有任务执行完毕！")
-
-    # ----------------------------
-    # 指令输出 (保持纯文本)
-    # ----------------------------
-    print("\n\n")
-    print("=" * 20 + " LINUX 可视化与投影指令 " + "=" * 20)
-    
-    for converted_file, original_file in converted_files:
-        aligned_file_name = os.path.basename(converted_file)
-        base_aligned_name = os.path.splitext(aligned_file_name)[0] + "_aligned.obj"
-        aligned_file = os.path.join(aligned_meshes_dir, base_aligned_name)
-        
-        # 定义原始文件的基本名称
-        base_name = os.path.basename(original_file).split('.')[0]
-        
-        # 根据使用的文件类型决定JSON文件名
-        if os.path.exists(aligned_file):
-            # 使用对齐文件名作为JSON基础名
-            json_base_name = os.path.splitext(base_aligned_name)[0]
-        else:
-            # 回退到原始文件名
-            json_base_name = base_name
-        
-        json_output = os.path.join(save_dir, f"{json_base_name}_results.json")
-        
-        if os.path.exists(json_output):
-            # 构建云服务器上的路径
-            cloud_aligned_mesh = f"/root/autodl-tmp/zac/ToothSeg/AlignedMeshes/{base_aligned_name}"
-            cloud_json_path = f"/root/autodl-tmp/zac/ToothSeg/ResultJson/{json_base_name}_results.json"
-            cloud_output_ply = f"/root/autodl-tmp/zac/ToothSeg/{base_name}_colored_model.ply"
-            
-            print(f"\n[ 文件: {base_name} ]")
-            print("# 1. 可视化 (生成PLY)")
-            print(f"python /root/autodl-tmp/zac/ToothSeg/ToothGroupNetwork-main/simple_tooth_visualize.py \\")
-            print(f"  --mesh_path \"{cloud_aligned_mesh}\" \\")
-            print(f"  --pred_json_path \"{cloud_json_path}\" \\")
-            print(f"  --output_file \"{cloud_output_ply}\"")
-            
-            print("# 2.生成纹理投影：python direct_obj_projection.py")
-            print("# 3.生成深度：python depth_map_generate.py")
 
 if __name__ == "__main__":
     main()

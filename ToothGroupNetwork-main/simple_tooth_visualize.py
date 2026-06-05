@@ -21,8 +21,12 @@ parser.add_argument('--output_file', type=str, default='colored_tooth_model.ply'
 args = parser.parse_args()
 
 print(f"正在加载网格模型: {args.mesh_path}")
-# 使用trimesh直接加载OBJ文件
-mesh = trimesh.load(args.mesh_path)
+# 保持顶点顺序，确保逐顶点预测标签与网格严格对应。
+mesh = trimesh.load_mesh(args.mesh_path, process=False, maintain_order=True)
+if isinstance(mesh, trimesh.Scene):
+    mesh = mesh.dump(concatenate=True)
+if not isinstance(mesh, trimesh.Trimesh):
+    raise TypeError(f"无法解析为三角网格: {type(mesh)}")
 
 print(f"正在加载预测结果: {args.pred_json_path}")
 # 加载预测结果JSON文件
@@ -35,14 +39,9 @@ labels = np.array(pred_data['labels']).reshape(-1)
 
 # 确保标签数量与顶点数量匹配
 if len(labels) != len(mesh.vertices):
-    print(f"警告: 标签数量 ({len(labels)}) 与顶点数量 ({len(mesh.vertices)}) 不匹配!")
-    # 如果不匹配，尝试重复或截断标签数组
-    if len(labels) > len(mesh.vertices):
-        labels = labels[:len(mesh.vertices)]
-    else:
-        # 如果标签数量少于顶点数量，重复标签
-        repeated_labels = np.tile(labels, len(mesh.vertices) // len(labels) + 1)
-        labels = repeated_labels[:len(mesh.vertices)]
+    raise ValueError(
+        f"标签数量 ({len(labels)}) 与顶点数量 ({len(mesh.vertices)}) 不匹配"
+    )
 
 # 创建颜色映射函数 - 基于标签值生成稳定的RGB颜色
 def label_to_color(label):
@@ -70,6 +69,8 @@ output_mesh.visual.vertex_colors = colors
 
 # 保存为带颜色的PLY文件
 output_path = args.output_file
+output_dir = os.path.dirname(os.path.abspath(output_path))
+os.makedirs(output_dir, exist_ok=True)
 output_mesh.export(output_path)
 print(f"带颜色的3D模型已成功保存到: {output_path}")
 print("\n使用说明:")
