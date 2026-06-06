@@ -280,17 +280,25 @@ def main():
     # ----------------------------
     log_section("2. 方向对齐 (Orientation Alignment)")
     print(f"  {Style.BLUE}>>> 正在旋转本次输入的 {len(converted_files)} 个模型...{Style.ENDC}")
-    try:
-        start_time = time.time()
-        converted_names = [os.path.basename(path) for path, _ in converted_files]
-        subprocess.run(
-            [sys.executable, align_script_path, "--input", *converted_names],
-            check=True,
+    start_time = time.time()
+    converted_names = [os.path.basename(path) for path, _ in converted_files]
+    failed_alignments = []
+    for converted_name in converted_names:
+        try:
+            subprocess.run(
+                [sys.executable, align_script_path, "--input", converted_name],
+                check=True,
+            )
+        except subprocess.CalledProcessError:
+            failed_alignments.append(converted_name)
+
+    elapsed = time.time() - start_time
+    if failed_alignments:
+        log_warning(
+            f"{len(failed_alignments)} 个模型对齐失败，将对这些模型使用原始文件继续。"
         )
-        elapsed = time.time() - start_time
+    else:
         log_success(f"对齐完成 (耗时 {elapsed:.1f}s)")
-    except subprocess.CalledProcessError:
-        log_error("对齐脚本执行失败，将使用原始文件继续。")
 
     # ----------------------------
     # 第三阶段：模型推理 (Inference)
